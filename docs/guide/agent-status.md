@@ -18,6 +18,7 @@ These work out of the box, with nothing to set up:
 - **Claude Code**
 - **Antigravity CLI**
 - **Codex CLI**
+- **Grok Build**
 
 ### Reporting status from scripts
 
