@@ -148,12 +148,16 @@ pub struct App {
     pub restore: Option<Restore>,
 }
 
-/// A terminal window's folder, any agent conversation in it, and any
-/// self-declared or OSC 7577 restore command.
+/// A terminal window's folder, what it was running, any agent conversation
+/// in it, and any self-declared or OSC 7577 restore command.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Terminal {
     #[serde(flatten)]
     pub folder: Option<Folder>,
+    /// The program in its foreground (`nvim`), opened again if the config
+    /// names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
     /// The agent's conversation in it (fallback when no `restore` command is
     /// reported).
     #[serde(default, skip_serializing_if = "Option::is_none")]

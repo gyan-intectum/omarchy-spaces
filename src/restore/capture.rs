@@ -87,6 +87,7 @@ fn capture_terminal(window: &SpaceWindow, live: &Live) -> Capture {
     };
     Capture::Saved(session::WindowKind::Terminal(session::Terminal {
         folder: Some(folder),
+        program: terminal.shell.program.clone(),
         conversation,
         restore,
     }))

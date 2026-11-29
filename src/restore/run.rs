@@ -65,7 +65,7 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
     let _running = Running::mark(&paths::restoring_file());
 
     let entries = desktop::Entries::load();
-    let plan_env = PlanEnv::live(&entries);
+    let plan_env = PlanEnv::live(&entries, config.restore.programs.clone());
     let has_uwsm_app = plan_env.has_uwsm_app;
 
     // Plan every window before reserving any space ID, dropping spaces with

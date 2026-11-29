@@ -1977,6 +1977,31 @@ fn restore_picks_up_conversations_where_they_were() {
 }
 
 #[test]
+fn restore_opens_the_programs_the_config_names_again() {
+    let id = "be6fb713-2beb-4233-86c2-266ee407ec56";
+    for config in ["", "[restore]\nprograms = [\"lazygit\"]\n"] {
+        let env = Env::new();
+        let notes = env.dir("notes");
+        env.write_config(config);
+        fs::create_dir_all(env.state()).unwrap();
+        let talk = json!({ "agent": "claude", "id": id, "folder": notes });
+        let saved = json!({ "instance": "before", "spaces": [{ "windows": [
+            { "tab": 1, "terminal": { "folder": notes, "program": "nvim" } },
+            { "tab": 2, "terminal": { "folder": notes, "program": "lazygit" } },
+            { "tab": 3, "terminal": { "folder": notes, "program": "rm" } },
+            { "tab": 4, "terminal": { "folder": notes, "program": "nvim",
+              "conversation": talk } },
+        ] }] });
+        fs::write(env.state().join("session.json"), saved.to_string()).unwrap();
+        env.ok(&["restore"]);
+        let noted = |file: &str| fs::read_to_string(env.home().join(file)).unwrap();
+        let nvim = if config.is_empty() { r#"["nvim"]"# } else { "" };
+        assert_eq!(noted("runs"), format!("{nvim}\n[\"lazygit\"]\n\n\n"));
+        assert_eq!(noted("resumed"), format!("\n\n\nclaude {id}\n"));
+    }
+}
+
+#[test]
 fn restore_opens_the_browsers_windows_among_the_terminals() {
     let env = Env::new();
     let notes = env.dir("notes");

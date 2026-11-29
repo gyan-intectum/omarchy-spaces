@@ -83,6 +83,9 @@ pub struct Restore {
     /// restore` does either way. 0.4.0 called it `auto`.
     #[serde(alias = "auto")]
     pub enabled: bool,
+    /// The programs a restart opens again in the terminals that were running
+    /// them, as their command names (`nvim`), without what they were given.
+    pub programs: Vec<String>,
     #[serde(flatten)]
     unknown: Unknown,
 }
@@ -91,6 +94,19 @@ impl Default for Restore {
     fn default() -> Self {
         Self {
             enabled: true,
+            programs: [
+                "nvim",
+                "vim",
+                "hx",
+                "lazygit",
+                "lazydocker",
+                "btop",
+                "htop",
+                "top",
+                "yazi",
+            ]
+            .map(String::from)
+            .to_vec(),
             unknown: Unknown::new(),
         }
     }
@@ -198,6 +214,14 @@ mod tests {
         let config = read("[restore]\nauto = false\n").unwrap();
         assert!(!config.restore.enabled, "0.4.0's name still works");
         assert!(config.unknown().is_empty());
+        let config = read("[restore]\nprograms = [\"lazygit\"]\n").unwrap();
+        assert_eq!(config.restore.programs, ["lazygit"]);
+        assert!(
+            Config::default()
+                .restore
+                .programs
+                .contains(&"nvim".to_string())
+        );
     }
 
     #[test]

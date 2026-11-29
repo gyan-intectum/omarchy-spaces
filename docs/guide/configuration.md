@@ -8,6 +8,9 @@ Spaces works without a config. To change something, make `~/.config/omarchy-spac
 
 [restore]
 enabled = true    # open your spaces again after you log out or restart
+# the programs opened again in the terminals that were running them, without
+# what they were given; a list of your own takes the place of this one
+programs = ["nvim", "vim", "hx", "lazygit", "lazydocker", "btop", "htop", "top", "yazi"]
 
 [sounds]
 enabled = false   # play a sound when an agent starts waiting for you, or finishes while you aren't looking

@@ -7,12 +7,13 @@ After you log out or restart, your spaces open again by themselves, `home` inclu
 - **Spaces and tabs**: their ids, names, icons, metadata and tab names.
 - **Terminals**: each in its folder and arranged as it was (splits and their sizes, groups, floating and fullscreen windows, monitors). Programs that report how to resume themselves via OSC 7577 (Program Resume Protocol) or `$XDG_RUNTIME_DIR/omarchy-spaces/windows/<pid>.json` are replayed under `space shell` in their saved position (see [Session companions](../internals/session-providers.md)).
 - **Agents**: any agent that reports OSC 7577 resumes on its own; as a fallback, a terminal that was running [one Spaces knows](agent-status.md#which-agents-show) picks its conversation up again, or starts a new one if there was nothing in it yet.
+- **Programs** such as `nvim`, `lazygit` and `btop`, the ones the [config](configuration.md) names: a terminal that was running one opens it again, as you'd start it with no arguments. Leaving it leaves you at your prompt.
 - **Browser windows and web apps** of Chromium, Chrome, Brave and Edge, with their tabs, each in the browser it was in. The tab you were on comes first, and the tabs load anew, without their history, groups or pins.
 - **Other apps**: any window whose process reported a `restore` command in `windows/<pid>.json`, or else any app with a desktop entry matching its window class, launched via `uwsm-app -- <id>.desktop`.
 
 ## What doesn't
 
-- Other programs in terminals, and what they had printed.
+- Other programs in terminals, what the programs that come back had open, and what the terminals had printed.
 - Firefox and Zen, for now.
 - Incognito windows, and windows of a browser on another data folder.
 - Likely dialogs (floating windows sharing their process with a tiled window), and apps with no desktop entry (or a `Hidden=true` or `Terminal=true` one).
@@ -49,7 +50,7 @@ A non-terminal window's report is read only from its own process, and only while
 
 ## What's saved
 
-To open your spaces again, Spaces saves what's in them as you go: terminals' folders, conversations, reported `restore` commands, browser URLs (except in incognito windows), and apps' desktop entries. It all stays in `~/.local/state/omarchy-spaces`, for only you to read.
+To open your spaces again, Spaces saves what's in them as you go: terminals' folders, the names of the programs running in them, conversations, reported `restore` commands, browser URLs (except in incognito windows), and apps' desktop entries. It all stays in `~/.local/state/omarchy-spaces`, for only you to read.
 
 | File | Holds |
 |---|---|

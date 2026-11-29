@@ -68,6 +68,7 @@ Create this file with only the keys you want to override (changes apply immediat
 
 [restore]
 enabled = true    # reopen spaces after logout/reboot
+programs = ["nvim", "vim", "hx", "lazygit", "lazydocker", "btop", "htop", "top", "yazi"]  # reopened (no args) in terminals that ran them; replaces the default list
 
 [sounds]
 enabled = false   # chime when an agent finishes or waits for input

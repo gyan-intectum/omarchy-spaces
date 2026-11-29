@@ -116,13 +116,15 @@ pub(crate) struct PlanEnv<'a> {
     pub dir_exists: Box<dyn Fn(&Path) -> bool + 'a>,
     pub as_root: bool,
     pub has_uwsm_app: bool,
+    /// The programs the config has opened again in their terminals.
+    pub programs: Vec<String>,
     pub opens_itself: Option<OpensItself<'a>>,
     terminal_entry: OnceCell<Option<String>>,
     terminal_entry_fn: Box<dyn Fn() -> Option<String> + 'a>,
 }
 
 impl<'a> PlanEnv<'a> {
-    pub(super) fn live(entries: &'a desktop::Entries) -> Self {
+    pub(super) fn live(entries: &'a desktop::Entries, programs: Vec<String>) -> Self {
         Self {
             entries,
             browsers: crate::browser::ADAPTERS,
@@ -130,6 +132,7 @@ impl<'a> PlanEnv<'a> {
             dir_exists: Box::new(Path::is_dir),
             as_root: unsafe { libc::geteuid() == 0 },
             has_uwsm_app: launch::on_path("uwsm-app"),
+            programs,
             opens_itself: None,
             terminal_entry: OnceCell::new(),
             terminal_entry_fn: Box::new(launch::terminal_entry),
@@ -227,6 +230,19 @@ fn plan_terminal(terminal: &session::Terminal, env: &PlanEnv<'_>) -> Launch {
         TerminalRun::ResumeAgent {
             agent: c.agent.clone(),
             id: c.id.clone(),
+        }
+    } else if !env.as_root
+        // Only a program the config names, so a saved session can't hold a
+        // command of its own.
+        && let Some(program) = terminal
+            .program
+            .as_ref()
+            .filter(|program| env.programs.contains(program))
+            .filter(|program| shell::encode_run(std::slice::from_ref(*program)).is_ok())
+    {
+        TerminalRun::Command {
+            argv: vec![program.clone()],
+            in_shell: true,
         }
     } else {
         TerminalRun::Plain
@@ -385,6 +401,7 @@ mod tests {
             dir_exists: Box::new(move |p| p.to_str().is_some_and(|s| existing_dirs.contains(&s))),
             as_root: false,
             has_uwsm_app: true,
+            programs: vec!["lazygit".into()],
             opens_itself: Some(Box::new(|_| false)),
             terminal_entry: OnceCell::new(),
             terminal_entry_fn: Box::new(|| Some("kitty".into())),
