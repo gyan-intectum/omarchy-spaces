@@ -3,6 +3,7 @@
 //! its name and the terminal it follows, is in the store (`spaces.rs`).
 
 pub mod browser;
+pub mod hook;
 pub mod space;
 pub mod status;
 pub mod tab;
@@ -10,6 +11,7 @@ pub mod window;
 
 pub use crate::restore::restore;
 pub use browser::open_browser;
+pub use hook::{hook as hook_browser, unhook as unhook_browser};
 pub use space::{
     NewOptions, close, current, go, icon, ls, meta_get, meta_rm, meta_set, new, rename, reorder,
     step,

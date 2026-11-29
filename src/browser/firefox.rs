@@ -30,6 +30,7 @@ pub(super) const ADAPTER: Adapter = Adapter {
     class_pattern: |_| format!("^{NAME}$"),
     is_class: |_, class| class == NAME,
     command,
+    tab_command,
     opens_itself,
     restoring,
     keep,
@@ -254,11 +255,29 @@ fn start(browser: &Browser, launcher: &str) -> Option<String> {
 /// a new one when it has no pages. When the profile is running already, that
 /// Firefox opens it.
 fn command(browser: &Browser, launcher: &str) -> Option<String> {
+    open_command(browser, launcher, "--new-window")
+}
+
+/// `--new-tab` has the running Firefox open the page in its most recent
+/// window, whatever its settings say of links from other apps.
+fn tab_command(browser: &Browser, launcher: &str) -> Option<String> {
+    let [url] = browser.urls.as_slice() else {
+        return None;
+    };
+    is_url(url).then(|| open_command(browser, launcher, "--new-tab"))?
+}
+
+fn open_command(browser: &Browser, launcher: &str, mode: &str) -> Option<String> {
+    // Not installed (any more): the caller opens it another way.
+    // (Tests have no Firefox to find.)
+    if !cfg!(test) && !crate::launch::on_path(NAME) {
+        return None;
+    }
     let mut command = format!("{launcher} {NAME}");
     if let Some(profile) = &browser.profile {
         command += &format!(" --profile {}", shell_quote(profile));
     }
-    command += " --new-window";
+    command += &format!(" {mode}");
     if !browser.urls.is_empty() {
         let url = browser.urls.get(browser.tab).filter(|url| is_url(url))?;
         command += &format!(" {}", shell_quote(url));
@@ -359,6 +378,28 @@ mod tests {
     fn unpacks_its_files() {
         let text = br#"{"windows":[]}"#;
         assert_eq!(decompress(&compress(text)).as_deref(), Some(&text[..]));
+    }
+
+    #[test]
+    fn opens_a_page_as_a_tab() {
+        let mut browser = Browser {
+            name: NAME.into(),
+            class: NAME.into(),
+            profile: Some("/p".into()),
+            app: false,
+            urls: vec!["https://a/".into()],
+            tab: 0,
+        };
+        assert_eq!(
+            tab_command(&browser, "exec").as_deref(),
+            Some("exec firefox --profile '/p' --new-tab 'https://a/'")
+        );
+        for urls in [vec![], vec!["https://a/".into(), "https://b/".into()]] {
+            browser.urls = urls;
+            assert_eq!(tab_command(&browser, "exec"), None);
+        }
+        browser.urls = vec!["--new-instance".into()];
+        assert_eq!(tab_command(&browser, "exec"), None);
     }
 
     #[test]

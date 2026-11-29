@@ -124,6 +124,45 @@ pub(crate) fn from_ancestors(
     None
 }
 
+/// Where an app that asks for something, a link say, was called from: the
+/// space of the nearest ancestor that is a terminal's shell or owns a window.
+/// Not by `SPACE_ID`, nor a terminal further up that started the app, as the
+/// app may have been moved since. An ancestor with several windows (so which is
+/// unknown) ends the search: the caller is then where you are.
+pub(crate) fn resolve_nearest(snapshot: &Snapshot, live: Option<&Live>) -> Option<Caller> {
+    from_nearest(&ancestors(std::process::id()), snapshot, live)
+}
+
+pub(crate) fn from_nearest(
+    chain: &[u32],
+    snapshot: &Snapshot,
+    live: Option<&Live>,
+) -> Option<Caller> {
+    for &pid in chain {
+        if let Some(live) = live {
+            for (space, terminals) in &live.terminals {
+                if let Some(terminal) = terminals.iter().find(|t| t.shell.pid == pid) {
+                    return Some(Caller {
+                        space: space.clone(),
+                        tab_key: (terminal.tab > 0).then_some(terminal.tab),
+                        window: Some(terminal.address.clone()),
+                        source: Source::Window,
+                    });
+                }
+            }
+        }
+        if let Some(window) = snapshot.space_windows.iter().find(|w| w.place.pid == pid) {
+            return (window.place.of == 1).then(|| Caller {
+                space: window.space.clone(),
+                tab_key: window.tab,
+                window: Some(window.address.clone()),
+                source: Source::Window,
+            });
+        }
+    }
+    None
+}
+
 /// Validates a `SPACE_ID` environment variable against the currently live spaces.
 pub(crate) fn from_env(raw: Option<&str>, snapshot: &Snapshot) -> Option<Caller> {
     let id = raw?.trim();
@@ -219,6 +258,53 @@ mod tests {
         // Multi-window server without a matching shell PID doesn't guess.
         assert_eq!(from_ancestors(&[999, 400], &snapshot, Some(&live)), None);
         assert_eq!(from_ancestors(&[999, 888], &snapshot, Some(&live)), None);
+    }
+
+    #[test]
+    fn an_app_is_where_its_window_is_not_where_its_terminal_was() {
+        let mut snapshot = Snapshot::default();
+        // A chat app started in a terminal of s1 (shell 450), now in s2; a
+        // second app with two windows, started there too.
+        snapshot
+            .space_windows
+            .push(space_window("0x1", 300, 1, "s2", 1));
+        snapshot
+            .space_windows
+            .push(space_window("0x2", 400, 2, "s2", 1));
+        snapshot
+            .space_windows
+            .push(space_window("0x3", 400, 2, "s3", 1));
+        snapshot
+            .space_windows
+            .push(space_window("0x4", 500, 1, "s1", 1));
+        let mut live = Live::default();
+        live.terminals.insert(
+            "s1".into(),
+            vec![Terminal {
+                address: "0x4".into(),
+                tab: 1,
+                pid: 500,
+                shell: Shell {
+                    pid: 450,
+                    folder: Folder::here("/p"),
+                    program: None,
+                    agent: None,
+                    conversation: None,
+                },
+            }],
+        );
+        let nearest =
+            |chain: &[u32]| from_nearest(chain, &snapshot, Some(&live)).map(|caller| caller.space);
+        // The app's window comes before the shell that started it.
+        assert_eq!(nearest(&[999, 300, 450, 500]).as_deref(), Some("s2"));
+        // Whereas `from_ancestors` takes that shell first.
+        let old = from_ancestors(&[999, 300, 450, 500], &snapshot, Some(&live)).unwrap();
+        assert_eq!(old.space, "s1");
+        // A terminal's own shell, called from itself.
+        assert_eq!(nearest(&[999, 450, 500]).as_deref(), Some("s1"));
+        // Which of an app's windows is unknown: not the terminal above it.
+        assert_eq!(nearest(&[999, 400, 450, 500]), None);
+        assert_eq!(nearest(&[999, 888]), None);
     }
 
     #[test]

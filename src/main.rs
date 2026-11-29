@@ -115,8 +115,17 @@ enum Cmd {
     /// in: its most recently focused browser window's, else those it last had,
     /// else Omarchy's default browser.
     Browser {
-        /// Open this page in it.
+        /// Open this page in it: as a tab of the space's browser window, if
+        /// it has one.
         url: Option<String>,
+        /// Have links from other apps open in the space you are in, by taking
+        /// the place of Omarchy's `omarchy-browser.desktop` in your own
+        /// applications folder (see docs/guide/browser.md).
+        #[arg(long, conflicts_with_all = ["url", "unhook"])]
+        hook: bool,
+        /// Put back the `omarchy-browser.desktop` that `--hook` replaced.
+        #[arg(long, conflicts_with = "url")]
+        unhook: bool,
     },
     /// Stream space, tab, focus, and agent-status changes as NDJSON lines.
     /// Strictly read-only, safe for scripts, hooks, and agents.
@@ -441,7 +450,9 @@ fn main() -> ExitCode {
         Cmd::Close { space } => commands::close(space),
         Cmd::Restore { file, auto } => commands::restore(file, auto),
         Cmd::Terminal { space, command } => commands::open_terminal(space, command),
-        Cmd::Browser { url } => commands::open_browser(url),
+        Cmd::Browser { hook: true, .. } => commands::hook_browser(),
+        Cmd::Browser { unhook: true, .. } => commands::unhook_browser(),
+        Cmd::Browser { url, .. } => commands::open_browser(url),
         Cmd::Events { types, no_snapshot } => events::events(types, no_snapshot),
         Cmd::Watch { sounds } => watch::watch(sounds),
         Cmd::Shell => shell::shell(),

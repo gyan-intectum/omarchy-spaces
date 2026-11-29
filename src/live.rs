@@ -809,8 +809,26 @@ pub(crate) fn here_folder(hypr: &Hypr) -> Result<PathBuf> {
 /// (or space) if run from inside a space window, else `here_folder`. Also
 /// returns the resolved space id when known.
 pub(crate) fn caller_folder(hypr: &Hypr) -> Result<(PathBuf, Option<String>)> {
+    caller_folder_in(hypr, true)
+}
+
+/// Like `caller_folder`, for what another app asks for, such as a link opened
+/// from a chat. The app's window tells the space it's in; `SPACE_ID` doesn't:
+/// an app keeps that of the space it was started in, wherever it is now, and
+/// the terminal that started it isn't where it is either. With no window to go
+/// by, it's the space you are in.
+pub(crate) fn app_caller_folder(hypr: &Hypr) -> Result<(PathBuf, Option<String>)> {
+    caller_folder_in(hypr, false)
+}
+
+fn caller_folder_in(hypr: &Hypr, from_env: bool) -> Result<(PathBuf, Option<String>)> {
     let (snapshot, live) = inspect(hypr)?;
-    if let Some(caller) = crate::context::resolve(&snapshot, Some(&live)) {
+    let caller = if from_env {
+        crate::context::resolve(&snapshot, Some(&live))
+    } else {
+        crate::context::resolve_nearest(&snapshot, Some(&live))
+    };
+    if let Some(caller) = caller {
         if let Some(window) = &caller.window
             && let Some(dir) = live
                 .terminals

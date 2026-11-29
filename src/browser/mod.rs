@@ -8,7 +8,7 @@
 //! only bring back the last.
 
 mod chromium;
-mod desktop;
+pub(crate) mod desktop;
 mod firefox;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -48,6 +48,9 @@ pub(super) struct Adapter {
     /// The shell command that opens a saved window again, or a new one when
     /// it has no pages.
     pub command: fn(&Browser, &str) -> Option<String>,
+    /// The shell command that opens its one page as a new tab of the
+    /// browser's last active window, if the browser has one.
+    pub tab_command: fn(&Browser, &str) -> Option<String>,
     /// Whether opening its windows again is left to the browser.
     pub opens_itself: fn(&Browser) -> bool,
     /// The windows the browser opens again itself as it starts, as it last
@@ -122,6 +125,14 @@ impl Browser {
     pub fn command(&self, launcher: &str) -> Option<String> {
         let adapter = self.adapter()?;
         (adapter.command)(self, launcher)
+    }
+
+    /// The command that opens its one page as a new tab in a window of its
+    /// browser and profile, the one it last had focus in. `None` when it
+    /// isn't one page it can open.
+    pub fn tab_command(&self, launcher: &str) -> Option<String> {
+        let adapter = self.adapter()?;
+        (adapter.tab_command)(self, launcher)
     }
 
     /// Whether opening it again is left to the browser.
@@ -210,29 +221,104 @@ pub fn known(name: &str) -> bool {
     ADAPTERS.iter().any(|adapter| (adapter.owns)(name))
 }
 
-/// The browser a process is, with its profile and no pages, if an adapter
-/// knows it by the session files it has open: to open another window like
-/// its regular ones.
-pub fn of_process(pid: u32) -> Option<Browser> {
-    ADAPTERS.iter().find_map(|adapter| {
-        let file = (adapter.files)(pid)
-            .into_iter()
-            .find(|file| file.group == REGULAR)?;
-        Some(Browser {
-            name: file.name.to_string(),
-            class: String::new(),
-            profile: Some(file.profile),
-            app: false,
-            urls: Vec::new(),
-            tab: 0,
+/// What a browser process has windows of, as its session files note them:
+/// the profiles, and each window's title, to tell a window's profile by. It
+/// is as stale as the files, which a browser writes every few seconds.
+#[derive(Default)]
+pub struct Known {
+    profiles: Vec<Browser>,
+    noted: Vec<Noted>,
+}
+
+/// The browser a process is, if an adapter knows it by the session files it
+/// has open, to open another window like its regular ones. Chromium has all its
+/// profiles in one process.
+pub fn known_process(pid: u32) -> Known {
+    ADAPTERS
+        .iter()
+        .find_map(|adapter| {
+            let files: Vec<SessionFile> = (adapter.files)(pid)
+                .into_iter()
+                .filter(|file| file.group == REGULAR)
+                .collect();
+            let noted: Vec<Noted> = files.iter().flat_map(|file| (adapter.read)(file)).collect();
+            let mut profiles: Vec<Browser> = Vec::new();
+            for file in files {
+                let browser = Browser {
+                    name: file.name.to_string(),
+                    class: String::new(),
+                    profile: Some(file.profile),
+                    app: false,
+                    urls: Vec::new(),
+                    tab: 0,
+                };
+                if !profiles.contains(&browser) {
+                    profiles.push(browser);
+                }
+            }
+            (!profiles.is_empty()).then_some(Known { profiles, noted })
         })
-    })
+        .unwrap_or_default()
+}
+
+impl Known {
+    pub fn new(profiles: Vec<Browser>, noted: Vec<(Browser, String)>) -> Self {
+        let noted = noted
+            .into_iter()
+            .enumerate()
+            .map(|(id, (browser, title))| Noted {
+                id: id as i32,
+                browser,
+                title,
+            })
+            .collect();
+        Known { profiles, noted }
+    }
+
+    /// Whether it's a browser an adapter knows.
+    pub fn is_browser(&self) -> bool {
+        !self.profiles.is_empty()
+    }
+
+    /// The profile of each it has windows of.
+    pub fn profiles(&self) -> &[Browser] {
+        &self.profiles
+    }
+
+    /// The profile a window is of, when it's sure: the only profile with a
+    /// window noted under exactly its page's title (its class's brand taken
+    /// off), and no more windows of the process, of any space, with that
+    /// title (`same`) than are noted with it. A title of none, of several
+    /// profiles' (as "New Tab" is), or that the files don't have yet says
+    /// nothing, so a new window is opened, whether there is one profile or
+    /// more: the files may not list them all.
+    pub fn profile_of(&self, class: &str, title: &str, same: usize) -> Option<Browser> {
+        let page = page_title(class, title)?;
+        let with: Vec<&Noted> = self.noted.iter().filter(|n| n.title == page).collect();
+        if same > with.len() {
+            return None;
+        }
+        let mut profiles = with.iter().map(|n| &n.browser.profile);
+        let first = profiles.next()?;
+        if profiles.any(|other| other != first) {
+            return None;
+        }
+        self.profiles
+            .iter()
+            .find(|p| &p.profile == first && p.name == with[0].browser.name)
+            .cloned()
+    }
 }
 
 /// The title of the page a browser window shows, from the window's title, if
 /// any browser adapter knows its class.
 pub fn page_title(class: &str, title: &str) -> Option<String> {
     ADAPTERS.iter().find_map(|a| (a.page_title)(class, title))
+}
+
+/// Whether a window's class is a web app's (`--app`), which has no tabs.
+pub fn is_web_app(class: &str) -> bool {
+    web_app_site(class).is_some()
 }
 
 /// The site name of a web-app window's class, if any browser adapter knows it.

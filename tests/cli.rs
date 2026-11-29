@@ -80,6 +80,20 @@ const STUBS: &[(&str, &str)] = &[
          echo \"$SPACES_RUN\" >> \"$HOME/runs\"\n\
          echo \"$SPACE_ID\" >> \"$HOME/space_ids\"",
     ),
+    // What opens a link when Spaces can't, and which browser that is: one
+    // that no adapter knows, unless the test writes `default-browser`.
+    (
+        "omarchy-launch-browser",
+        "echo \"$*\" >> \"$HOME/browser-launched\"",
+    ),
+    (
+        "omarchy-cmd-default-browser",
+        "cat \"$HOME/default-browser\" 2>/dev/null || echo vivaldi.desktop",
+    ),
+    (
+        "omarchy-notification-send",
+        "echo \"$*\" >> \"$HOME/notified\"",
+    ),
     ("ghostty", "pwd >> \"$HOME/launched-for-real\""),
     ("kitty", "pwd >> \"$HOME/launched-for-real\""),
     ("chromium", "pwd >> \"$HOME/launched-for-real\""),
@@ -4781,4 +4795,140 @@ exit 0
         remaining.is_empty(),
         "status file should be cleared on shell exit: {remaining:?}"
     );
+}
+
+/// What a link was opened with, once it has been: it runs on its own.
+fn link_opened_with(env: &Env) -> String {
+    let file = env.home().join("browser-launched");
+    for _ in 0..100 {
+        if let Ok(text) = fs::read_to_string(&file)
+            && !text.is_empty()
+        {
+            return text;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    String::new()
+}
+
+#[test]
+fn a_link_with_no_hyprland_still_opens() {
+    let env = Env::new();
+    let mut command = env.command(&["browser", "https://example.com/a?b=1&c='2'"]);
+    command.env_remove("HYPRLAND_INSTANCE_SIGNATURE");
+    let out = command.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        link_opened_with(&env).trim(),
+        "https://example.com/a?b=1&c='2'"
+    );
+}
+
+#[test]
+fn a_link_in_a_space_with_no_browser_opens_with_the_default_one() {
+    let env = Env::new();
+    env.add_terminal("s1:1", &env.dir("ren"));
+    env.set_active("s1:1");
+    env.ok(&["browser", "https://example.com/"]);
+    assert_eq!(link_opened_with(&env).trim(), "https://example.com/");
+    // A link is never an option.
+    let err = env.fails(&["browser", "--", "--incognito"]);
+    assert!(err.contains("isn't a link"), "{err}");
+}
+
+#[test]
+fn a_link_is_never_handed_to_a_browser_that_hands_it_back() {
+    let env = Env::new();
+    // Omarchy's own entry, which only has the default browser open it, and one
+    // that runs `space`.
+    let entries = env.home().join(".local/share/applications");
+    fs::write(
+        entries.join("loop.desktop"),
+        "[Desktop Entry]\nExec=space browser %U\n",
+    )
+    .unwrap();
+    for entry in ["omarchy-browser.desktop", "loop.desktop"] {
+        fs::write(env.home().join("default-browser"), format!("{entry}\n")).unwrap();
+        let _ = fs::remove_file(env.home().join("notified"));
+        for hyprland in [true, false] {
+            let mut command = env.command(&["browser", "https://example.com/"]);
+            if !hyprland {
+                command.env_remove("HYPRLAND_INSTANCE_SIGNATURE");
+            }
+            let out = command.output().unwrap();
+            assert!(!out.status.success(), "{entry}, hyprland: {hyprland}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("hand the link back to `space browser`"),
+                "{err}"
+            );
+        }
+        thread::sleep(Duration::from_millis(200));
+        assert!(!env.home().join("browser-launched").exists(), "{entry}");
+        // Not silently: it says so.
+        let said = fs::read_to_string(env.home().join("notified")).unwrap();
+        assert!(said.contains("Couldn't open a link"), "{said}");
+    }
+}
+
+#[test]
+fn a_refused_link_is_said_not_dropped() {
+    let env = Env::new();
+    let err = env.fails(&["browser", "--", "-x"]);
+    assert!(err.contains("isn't a link"), "{err}");
+    let said = fs::read_to_string(env.home().join("notified")).unwrap();
+    assert!(said.contains("Couldn't open a link"), "{said}");
+}
+
+#[test]
+fn hooking_replaces_omarchys_entry_and_unhooking_restores_it_exactly() {
+    let env = Env::new();
+    let entry = env
+        .home()
+        .join(".local/share/applications/omarchy-browser.desktop");
+    let omarchy = "[Desktop Entry]\nExec=omarchy-launch-browser %U\nIcon=omarchy-browser\n";
+    fs::write(&entry, omarchy).unwrap();
+    // Not Hyprland's: it needs none.
+    let mut hook = env.command(&["browser", "--hook"]);
+    hook.env_remove("HYPRLAND_INSTANCE_SIGNATURE");
+    assert!(hook.output().unwrap().status.success());
+    let hooked = fs::read_to_string(&entry).unwrap();
+    assert!(
+        hooked.contains("browser -- %u\n") && hooked.contains("x-scheme-handler/https"),
+        "{hooked}"
+    );
+    // It sets nothing of the user's.
+    assert!(!env.home().join(".config/mimeapps.list").exists());
+    env.ok(&["browser", "--unhook"]);
+    assert_eq!(fs::read_to_string(&entry).unwrap(), omarchy);
+    env.ok(&["browser", "--unhook"]);
+    assert_eq!(fs::read_to_string(&entry).unwrap(), omarchy);
+}
+
+#[test]
+fn a_window_with_no_link_falls_back_and_a_link_comes_after_dashes() {
+    let env = Env::new();
+    let run = |args: &[&str]| {
+        let mut command = env.command(args);
+        command.env_remove("HYPRLAND_INSTANCE_SIGNATURE");
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    // The app launcher's "Browser", and the entry with nothing after `--`.
+    run(&["browser"]);
+    run(&["browser", "--"]);
+    thread::sleep(Duration::from_millis(300));
+    let text = fs::read_to_string(env.home().join("browser-launched")).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
+    let _ = fs::remove_file(env.home().join("browser-launched"));
+    run(&["browser", "--", "https://example.com/x"]);
+    assert_eq!(link_opened_with(&env).trim(), "https://example.com/x");
 }
