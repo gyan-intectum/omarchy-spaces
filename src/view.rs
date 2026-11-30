@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::live::{Live, Row, Screen, Snapshot, TerminalRow};
 use crate::name;
 use crate::status::Status;
-use crate::tabs;
+use crate::tabs::{self, App};
 
 /// Goes up when what's printed changes in a way that a reader made for the
 /// last one can't read, so that the plugin updated without `space`, or the
@@ -58,6 +58,8 @@ struct Tab {
     named: bool,
     status: Option<Status>,
     windows: u32,
+    /// The apps open in it, each once, last used first.
+    apps: Vec<App>,
     /// Whether its monitor shows it.
     active: bool,
 }
@@ -148,6 +150,7 @@ fn monitor<'a>(screen: &'a Screen, snapshot: &Snapshot, live: &Live, rows: &[Row
                 named: tab.named,
                 status: tab.status,
                 windows: tab.windows,
+                apps: tab.apps,
                 active: tab.shown,
             })
             .collect(),

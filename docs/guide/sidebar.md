@@ -48,6 +48,7 @@ The tabs sit past the sidebar's edge, and two keys on the `com.t4t5.spaces` entr
   "tabs": {
     "numerals": ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"],
     "labels": false,
+    "icons": true,
     "newTab": false
   }
 }
@@ -55,6 +56,7 @@ The tabs sit past the sidebar's edge, and two keys on the `com.t4t5.spaces` entr
 
 - `numerals`: a list of strings to number tabs 1–10 with, or `false` for no numbers.
 - `labels`: `false` shows only the numbers, without the tabs' names.
+- `icons`: `true` shows the icons of the apps open in each tab, stacked, the last used on top: a terminal's is that of what runs in it when that has a desktop entry (`nvim`), or the mark Omarchy's agents panel shows for it when it's an agent (`claude`). With `labels: false` and `numerals: false` too, tabs show only their icons.
 - `newTab`: `false` hides the `+`.
 
 ### Another widget in place of the tabs
@@ -84,7 +86,7 @@ A widget for `tabsWidget` is an ordinary bar widget: Spaces sets `bar`, `moduleN
 - `version`: the version of this API, now `1`.
 - `space`: the space shown on this screen, `{ id, label, named, icon, folder, meta, status, terminals }`. `icon` is a glyph, emoji, image path, or `""`; `folder` is the space's folder path or `""`; `meta` is its metadata object (`space meta`); `status` is `""`, `"working"`, `"done"` or `"waiting"`; `terminals` is its terminal windows, each `{ address, tab, folder, program, label, title, status, statusChangedAt }`. A terminal's `title` is its window's title, and `statusChangedAt` when its `status` last changed, in milliseconds since 1970 (`0` with no status). Spaces counts that from when it started watching, so it starts over when the shell restarts.
 - `spaces`: every space in sidebar order, each `{ id, label, named, icon, folder, meta, status, active, windows, leftAt, terminals }`.
-- `tabs`: its tabs, each `{ id, slot, label, named, status, active }`. `slot` is the tab's number; `status` is `""`, `"working"`, `"done"` or `"waiting"`.
+- `tabs`: its tabs, each `{ id, slot, label, named, status, apps, active }`. `slot` is the tab's number; `status` is `""`, `"working"`, `"done"` or `"waiting"`; `apps` are the apps open in it, each once, the last used first, as `{ class, program }`: its window's class, and what runs in it for a terminal, `""` when there's none.
 - `sidebarOpen`: whether the sidebar is expanded on this screen.
 - `renaming`, `renameText` and `renameSelected`: the id of the tab being renamed, the name typed so far, and whether all of it is selected (so the next keypress replaces it). Spaces takes the keys: Enter keeps the name, Escape drops it.
 - `goToSpace(id)`, `goToTab(target)` and `goToWindow(address)`: a tab by its id or its number, a window by its address.

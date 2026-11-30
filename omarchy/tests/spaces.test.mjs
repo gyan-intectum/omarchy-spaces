@@ -1,13 +1,13 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts } from "../Spaces.mjs"
+import { agentMarks, isLight, cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
   { name: "eDP-1", space: "s1", tab: "s1:2", refresh: 120, tiled: true, tabs: [
     { id: "s1:1", slot: 1, label: "server", named: true, status: "waiting", windows: 2, active: false },
-    { id: "s1:2", slot: 2, label: "claude", named: false, status: null, windows: 1, active: true },
+    { id: "s1:2", slot: 2, label: "claude", named: false, status: null, windows: 1, apps: [{ class: "kitty", program: "nvim" }, 7, { class: "firefox" }], active: true },
   ] },
   { name: "DP-1", space: "s1", tab: "s1:11", refresh: 60, tiled: false, tabs: [
     { id: "s1:11", slot: 1, label: "", named: false, status: null, windows: 0, active: true },
@@ -26,7 +26,7 @@ test("parses a line of space watch", () => {
   const state = parseState(line(JSON.parse(json)))
   assert.equal(state.space, "0.1.0")
   assert.equal(state.focused, "eDP-1")
-  assert.deepEqual(state.monitors[0].tabs[1], { id: "s1:2", slot: 2, label: "claude", named: false, status: "", windows: 1, active: true })
+  assert.deepEqual(state.monitors[0].tabs[1], { id: "s1:2", slot: 2, label: "claude", named: false, status: "", windows: 1, apps: [{ class: "kitty", program: "nvim" }, { class: "firefox", program: "" }], active: true })
   assert.deepEqual(state.monitors.map((m) => [m.name, m.space, m.tab, m.refresh, m.tiled]), [["eDP-1", "s1", "s1:2", 120, true], ["DP-1", "s1", "s1:11", 60, false]])
   const rows = state.spaces
   assert.equal(rows.length, 4)
@@ -323,9 +323,9 @@ test("hands widgets in a slot a space and tabs of their own", () => {
   assert.deepEqual(publicSpaceRow(state.spaces[0]), { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, status: "waiting", active: true, windows: 3, leftAt: 1000, terminals: [term] })
   assert.deepEqual(publicTerminal({ address: "0x1a", status: "bogus" }), { address: "0x1a", tab: "", folder: "", program: "", label: "", title: "", status: "", statusChangedAt: 0 })
 
-  const tab = publicTab({ id: "s1:2", slot: 2, label: "claude", named: false, status: "working", windows: 1, active: true, pid: 99 })
-  assert.deepEqual(tab, { id: "s1:2", slot: 2, label: "claude", named: false, status: "working", active: true })
-  assert.deepEqual(publicTab({ id: "s1:1", status: "bogus" }), { id: "s1:1", slot: 0, label: "", named: false, status: "", active: false })
+  const tab = publicTab({ id: "s1:2", slot: 2, label: "claude", named: false, status: "working", windows: 1, apps: [{ class: "kitty" }], active: true, pid: 99 })
+  assert.deepEqual(tab, { id: "s1:2", slot: 2, label: "claude", named: false, status: "working", apps: [{ class: "kitty", program: "" }], active: true })
+  assert.deepEqual(publicTab({ id: "s1:1", status: "bogus" }), { id: "s1:1", slot: 0, label: "", named: false, status: "", apps: [], active: false })
 })
 
 test("reads the sidebar's settings, blocks and space widgets from barConfig", () => {
@@ -609,4 +609,16 @@ test("drags spaces, never home, only past the threshold", () => {
   assert.deepEqual([0, 1, 2].map((i) => dragShift(i, -1, 1, 30)), [0, 0, 0], "no drag")
   assert.deepEqual(moveRow(["h", "a", "b", "c"], 1, 3), ["h", "b", "c", "a"])
   assert.deepEqual(moveRow(["h", "a", "b", "c"], 3, 1), ["h", "c", "a", "b"])
+})
+
+test("finds the agents' marks in Omarchy's agents panel", () => {
+  const assets = "file:///opt/omarchy/shell/plugins/agents/assets/"
+  assert.deepEqual(agentMarks("claude", "/opt/omarchy/", false), [assets + "claude.svg"])
+  assert.deepEqual(agentMarks("codex", "/opt/omarchy", true), [assets + "codex-light.svg", assets + "codex.svg"])
+  assert.deepEqual(agentMarks("claude", "", false), ["file:///usr/share/omarchy/shell/plugins/agents/assets/claude.svg"])
+  assert.deepEqual(agentMarks("", "/opt/omarchy", false), [])
+  assert.deepEqual(agentMarks("../x", "/opt/omarchy", false), [])
+  assert.deepEqual(agentMarks("npm run dev", "/opt/omarchy", false), [])
+  assert.equal(isLight(1, 1, 1), true)
+  assert.equal(isLight(0.1, 0.1, 0.1), false)
 })

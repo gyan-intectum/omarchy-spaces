@@ -282,6 +282,7 @@ BarWidget {
         numerals: root.tabsSettings.numerals === false ? false
           : Array.isArray(root.tabsSettings.numerals) ? root.tabsSettings.numerals : null
         labels: root.tabsSettings.labels !== false
+        icons: root.tabsSettings.icons === true
         newTab: root.tabsSettings.newTab !== false
         onGoToTab: function(target) { spacesApi.goToTab(target) }
         onNewTabRequested: root.run(["space", "tab", "new"])

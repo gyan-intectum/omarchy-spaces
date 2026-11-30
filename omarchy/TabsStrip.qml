@@ -29,7 +29,10 @@ Item {
   // From the `tabs` settings.
   property var numerals: null
   property bool labels: true
+  property bool icons: false
   property bool newTab: true
+  // Whether the bar is light, for the agents' marks made for light surfaces.
+  readonly property bool lightBar: Spaces.isLight(Color.bar.background.r, Color.bar.background.g, Color.bar.background.b)
 
   signal goToTab(string target)
   signal newTabRequested()
@@ -240,9 +243,9 @@ Item {
     }
   }
 
-  // One tab, or an empty number on `home`: draws its numeral, label, status
-  // dot, and inline rename field, and handles clicks, double-clicks, menus,
-  // and drag-to-reorder.
+  // One tab, or an empty number on `home`: draws its numeral, app icons,
+  // label, status dot, and inline rename field, and handles clicks,
+  // double-clicks, menus, and drag-to-reorder.
   component TabCell: Item {
     id: button
 
@@ -264,6 +267,8 @@ Item {
       if (button.gap) return button.gapRun ? "…" : (button.numberText || button.fallbackSlot)
       if (root.vertical) return button.numberText || button.fallbackSlot
       var text = root.labels && button.tab ? button.tab.label : ""
+      // The numeral is drawn before the icons.
+      if (button.iconsShown) return text
       if (!button.numberText && !text) return button.fallbackSlot
       return button.numberText + (button.numberText && text ? " " : "") + text
     }
@@ -281,8 +286,20 @@ Item {
 
     readonly property real dotRoom: button.status !== "" && !root.vertical ? dot.width + Style.spacing.sm : 0
 
+    // The icons of the apps in it, stacked after the numeral, last used on
+    // top, as big as the bar's tray icons.
+    readonly property var iconApps: root.icons && !root.vertical && button.tab ? button.tab.apps.slice(0, 3) : []
+    readonly property bool iconsShown: button.iconApps.length > 0 && !button.editing
+    readonly property int iconSize: Style.bar.iconSize
+    readonly property real iconStep: Math.round(button.iconSize * 0.45)
+    readonly property real iconsWidth: button.iconSize + button.iconStep * (button.iconApps.length - 1)
+    // How far the numeral and icons push the label along.
+    readonly property real iconsRoom: button.iconsShown
+      ? (iconsNumber.visible ? iconsNumber.implicitWidth : 0) + button.iconsWidth + (button.displayText !== "" ? Style.spacing.sm : 0)
+      : 0
+
     property real cap: Infinity
-    readonly property real natural: Math.min((button.editing ? editor.implicitWidth : label.implicitWidth) + button.dotRoom + root.tabPadding * 2, Style.space(220))
+    readonly property real natural: Math.min((button.editing ? editor.implicitWidth : label.implicitWidth) + button.iconsRoom + button.dotRoom + root.tabPadding * 2, Style.space(220))
     width: root.vertical ? root.barSize : (button.editing ? button.natural : Math.min(button.natural, button.cap))
     height: root.vertical ? Style.space(26) : root.barSize
 
@@ -297,10 +314,68 @@ Item {
     }
 
     Text {
+      id: iconsNumber
+      visible: button.iconsShown && button.numberText !== ""
+      x: root.tabPadding
+      anchors.verticalCenter: parent.verticalCenter
+      textFormat: Text.PlainText
+      text: button.numberText + " "
+      color: label.color
+      opacity: label.opacity
+      font: label.font
+    }
+
+    Item {
+      visible: button.iconsShown
+      x: root.tabPadding + (iconsNumber.visible ? iconsNumber.implicitWidth : 0)
+      anchors.verticalCenter: parent.verticalCenter
+      width: button.iconsWidth
+      height: button.iconSize
+      opacity: button.current ? 1 : 0.7
+
+      Repeater {
+        model: button.iconApps
+
+        // The icon of what runs in the terminal, or the mark Omarchy's agents
+        // panel draws for it when it's an agent, else the app's: each tried in
+        // turn until one loads.
+        Image {
+          id: appIcon
+          required property var modelData
+          required property int index
+          x: index * button.iconStep
+          z: button.iconApps.length - index
+          width: button.iconSize
+          height: button.iconSize
+          fillMode: Image.PreserveAspectFit
+          // Decoded at physical pixels, so it's sharp on HiDPI displays.
+          sourceSize.width: Math.round(button.iconSize * Screen.devicePixelRatio)
+          sourceSize.height: Math.round(button.iconSize * Screen.devicePixelRatio)
+          // Desktop entries are read in the background, so they're looked up
+          // again as they come.
+          readonly property var candidates: {
+            var app = appIcon.modelData
+            DesktopEntries.applications.values
+            var program = app.program ? DesktopEntries.byId(app.program) : null
+            var found = program && program.icon ? [Quickshell.iconPath(program.icon, true)]
+              : Spaces.agentMarks(app.program, Quickshell.env("OMARCHY_PATH"), root.lightBar)
+            var entry = DesktopEntries.heuristicLookup(app.class)
+            var all = found.concat([Quickshell.iconPath(entry ? entry.icon : "", "application-x-executable")])
+            return all.filter(function(url) { return url !== "" })
+          }
+          property int tried: 0
+          onCandidatesChanged: appIcon.tried = 0
+          source: appIcon.candidates[Math.min(appIcon.tried, appIcon.candidates.length - 1)]
+          onStatusChanged: if (appIcon.status === Image.Error && appIcon.tried < appIcon.candidates.length - 1) appIcon.tried += 1
+        }
+      }
+    }
+
+    Text {
       id: label
       visible: !button.editing
       anchors.fill: parent
-      anchors.leftMargin: root.vertical ? 0 : root.tabPadding
+      anchors.leftMargin: root.vertical ? 0 : root.tabPadding + button.iconsRoom
       anchors.rightMargin: root.vertical ? 0 : root.tabPadding + button.dotRoom
       verticalAlignment: Text.AlignVCenter
       horizontalAlignment: Text.AlignHCenter

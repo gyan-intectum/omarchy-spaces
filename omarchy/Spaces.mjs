@@ -51,6 +51,7 @@ export function parseState(text) {
             named: tab.named === true,
             status: status(tab.status),
             windows: number(tab.windows),
+            apps: apps(tab.apps),
             active: tab.active === true,
           })),
       })),
@@ -122,6 +123,26 @@ export function needsUpdate(pluginVersion, spaceVersion) {
 
 function number(value) {
   return typeof value === "number" ? value : 0
+}
+
+// The files Omarchy's agents panel draws an agent's mark from, as URLs to
+// try in turn, by the agent's command (`claude`): on a light bar, the one
+// made for light surfaces first.
+export function agentMarks(program, omarchyPath, light) {
+  const name = String(program || "")
+  if (!/^[\w-]+$/.test(name)) return []
+  const base = String(omarchyPath || "/usr/share/omarchy").replace(/\/$/, "") + "/shell/plugins/agents/assets/" + name
+  return (light ? [base + "-light.svg", base + ".svg"] : [base + ".svg"]).map(fileUrl)
+}
+
+// A tab's apps: `{ class, program }`, "" for what isn't known.
+function apps(value) {
+  return (Array.isArray(value) ? value : [])
+    .filter((app) => app && typeof app.class === "string")
+    .map((app) => ({
+      class: app.class,
+      program: typeof app.program === "string" ? app.program : "",
+    }))
 }
 
 // A monitor by its name, one without tabs when there's none.
@@ -563,8 +584,12 @@ export function ease(bezier, x) {
 // above it. Given the bar's colour (0 to 1 a channel), a light one takes a
 // lighter shade, which is enough to set it back.
 export function recessAlpha(r, g, b) {
-  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
-  return luminance > 0.5 ? 0.07 : 0.3
+  return isLight(r, g, b) ? 0.07 : 0.3
+}
+
+// Whether a colour (0 to 1 a channel) is light.
+export function isLight(r, g, b) {
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5
 }
 
 // ---------------------------------------------------------------- slots
@@ -900,6 +925,7 @@ export function publicTab(tab) {
     label: String(tab.label || ""),
     named: tab.named === true,
     status: status(tab.status),
+    apps: apps(tab.apps),
     active: tab.active === true,
   }
 }

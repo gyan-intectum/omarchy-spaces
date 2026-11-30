@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::Serialize;
+
 use crate::browser;
 use crate::live::{Live, Row, Snapshot};
 use crate::monitors;
@@ -24,8 +26,20 @@ pub(crate) struct Tab {
     /// What most needs you among the agents in its windows.
     pub status: Option<Status>,
     pub windows: u32,
+    /// The apps open in it, each once, last used first.
+    pub apps: Vec<App>,
     /// Whether its monitor shows it.
     pub shown: bool,
+}
+
+/// An app open in a tab, as what tells its icon.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct App {
+    /// Its window's class.
+    pub class: String,
+    /// What runs in it, for a terminal running something (`nvim`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
 }
 
 /// A space's tabs on a monitor, in the order they show.
@@ -80,21 +94,28 @@ fn slots(space: &str, monitor: &str, snapshot: &Snapshot) -> Vec<(u8, u8)> {
 }
 
 fn tab(space: &str, key: u8, snapshot: &Snapshot, live: &Live, row: Option<&Row>) -> Tab {
-    let windows: Vec<_> = snapshot
+    let mut windows: Vec<_> = snapshot
         .space_windows
         .iter()
         .filter(|w| w.space == space && w.tab == Some(key))
         .collect();
+    // Last used first. Windows that never had focus say -1, and go last.
+    windows.sort_by_key(|w| u64::try_from(w.focus).unwrap_or(u64::MAX));
+    let terminal_of = |address: &str| row?.terminals.iter().find(|t| t.address == address);
+    let mut apps: Vec<App> = Vec::new();
+    for window in windows.iter().filter(|w| !w.class.is_empty()) {
+        let app = App {
+            class: window.class.clone(),
+            program: terminal_of(&window.address).and_then(|t| t.program.clone()),
+        };
+        if !apps.contains(&app) {
+            apps.push(app);
+        }
+    }
     let name = row.and_then(|row| row.tabs.get(&key)).cloned();
     let label = || {
-        // Windows that never had focus say -1, and go last.
-        let last_used = windows
-            .iter()
-            .min_by_key(|w| u64::try_from(w.focus).unwrap_or(u64::MAX))?;
-        let terminal = row?
-            .terminals
-            .iter()
-            .find(|t| t.address == last_used.address);
+        let last_used = windows.first()?;
+        let terminal = terminal_of(&last_used.address);
         Some(terminal.map_or_else(|| app_name(&last_used.class), |t| t.label.clone()))
     };
     Tab {
@@ -111,6 +132,7 @@ fn tab(space: &str, key: u8, snapshot: &Snapshot, live: &Live, row: Option<&Row>
             .filter_map(|w| live.statuses.get(&w.address).copied())
             .max(),
         windows: windows.len().try_into().unwrap_or(u32::MAX),
+        apps,
         shown: false,
     }
 }
@@ -135,7 +157,9 @@ fn app_name(class: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::live::Screen;
+    use crate::layout::Rect;
+    use crate::live::{Screen, SpaceWindow};
+    use crate::terminal::Place;
 
     #[test]
     fn names_apps_from_window_classes() {
@@ -173,5 +197,43 @@ mod tests {
                 ("home:12", None, false)
             ]
         );
+    }
+
+    #[test]
+    fn tells_the_apps_in_a_tab_last_used_first() {
+        let mut snapshot = Snapshot::default();
+        for (address, class, focus) in [
+            ("0x1", "kitty", 5),
+            ("0x2", "firefox", 1),
+            ("0x3", "kitty", 2),
+            ("0x4", "obsidian", -1),
+            ("0x5", "", 3),
+        ] {
+            snapshot.space_windows.push(SpaceWindow {
+                address: address.into(),
+                place: Place {
+                    pid: 1,
+                    nth: 0,
+                    of: 1,
+                },
+                space: "s1".into(),
+                tab: Some(1),
+                class: class.into(),
+                title: String::new(),
+                rect: Rect::default(),
+                floating: false,
+                fullscreen: 0,
+                grouped: Vec::new(),
+                focus,
+            });
+        }
+        let app = |class: &str| App {
+            class: class.into(),
+            program: None,
+        };
+        let tab = tab("s1", 1, &snapshot, &Live::default(), None);
+        assert_eq!(tab.apps, [app("firefox"), app("kitty"), app("obsidian")]);
+        assert_eq!(tab.label, "Firefox");
+        assert_eq!(tab.windows, 5);
     }
 }
