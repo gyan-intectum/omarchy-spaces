@@ -700,15 +700,22 @@ pub fn command_in(command: &str, dir: &Path, env: &[(&str, &str)]) -> String {
     format!("cd -- {dir} && export {set} && {command}")
 }
 
-/// Whether the window run by `pid` was started with `key` set to `value`.
-pub fn was_given(pid: u32, key: &str, value: &str) -> bool {
-    // Tests' windows have no processes.
-    if fakes().is_some() {
-        return true;
-    }
-    let given = format!("{key}={value}");
-    std::fs::read(format!("/proc/{pid}/environ"))
-        .is_ok_and(|env| env.split(|&b| b == 0).any(|var| var == given.as_bytes()))
+/// What the process `pid` was started with `key` set to, if it was.
+pub fn given(pid: u32, key: &str) -> Option<String> {
+    // Tests' windows have no processes: what they were given is in a file
+    // for each, a line for each variable.
+    let (env, separator) = match fakes() {
+        Some(fakes) => (
+            fakes.with_file_name("environs").join(pid.to_string()),
+            b'\n',
+        ),
+        None => (PathBuf::from(format!("/proc/{pid}/environ")), 0),
+    };
+    let env = std::fs::read(env).ok()?;
+    let prefix = format!("{key}=");
+    env.split(|&b| b == separator)
+        .find_map(|var| var.strip_prefix(prefix.as_bytes()))
+        .map(|value| String::from_utf8_lossy(value).into_owned())
 }
 
 /// `value` in single quotes for `sh`.
@@ -804,6 +811,29 @@ mod tests {
             Some(30)
         );
         assert_eq!(pid(in_place(&[], of(0, 2), Some(10))), None);
+    }
+
+    #[test]
+    fn reads_what_a_process_was_given() {
+        let mut child = Command::new("sleep")
+            .arg("5")
+            .env("SPACES_TEST_GIVEN", "a-b-1")
+            .spawn()
+            .unwrap();
+        // Its environment is there a moment after `sleep` starts running.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while given(child.id(), "SPACES_TEST_GIVEN").is_none()
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            given(child.id(), "SPACES_TEST_GIVEN").as_deref(),
+            Some("a-b-1")
+        );
+        assert_eq!(given(child.id(), "SPACES_TEST_GIVEN_NOT"), None);
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

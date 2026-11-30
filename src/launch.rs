@@ -80,6 +80,18 @@ fn prefers_ghostty(config_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// The desktop entry of the terminal you chose in Omarchy, as `foot`, if
+/// `xdg-terminal-exec` says.
+pub fn terminal_entry() -> Option<String> {
+    let output = std::process::Command::new("xdg-terminal-exec")
+        .arg("--print-id")
+        .output()
+        .ok()?;
+    let id = String::from_utf8(output.stdout).ok()?;
+    let id = id.trim().split(':').next()?.trim_end_matches(".desktop");
+    (!id.is_empty()).then(|| id.to_string())
+}
+
 /// Runs an app as Omarchy does, in a scope of its own. Outside a uwsm session,
 /// without it.
 pub fn app_launcher() -> &'static str {

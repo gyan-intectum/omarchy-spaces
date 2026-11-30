@@ -121,6 +121,9 @@ pub fn watch(sounds: bool) -> Result<()> {
     // without it, and without it when another watch already serves them,
     // retrying on the slow tick so an overlapping restart takes over cleanly.
     let mut hub = serve_hub();
+    // Whether a window opened out of sight, where a restore leaves its
+    // windows, for it to be brought out once no restore is running.
+    let mut strays = false;
 
     loop {
         let now = Instant::now();
@@ -342,6 +345,7 @@ pub fn watch(sounds: bool) -> Result<()> {
             settled_at.get_or_insert_with(|| Instant::now() + SETTLE);
             match message {
                 Message::Hyprland(event) => {
+                    strays |= restore::opens_out_of_sight(&event);
                     changed = changed.max(Change::of(&event));
                     follow_title(&event, &mut snapshot);
                     let before = focused.clone();
@@ -352,6 +356,9 @@ pub fn watch(sounds: bool) -> Result<()> {
                 }
                 Message::HyprlandGone => bail!("Hyprland's events stopped"),
             }
+        }
+        if strays {
+            strays = !restore::bring_out_strays(&hypr);
         }
         let now = Instant::now();
         let again = again_at.is_some_and(|at| at <= now);

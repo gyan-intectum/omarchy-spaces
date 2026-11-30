@@ -86,6 +86,8 @@ pub struct Restore {
     /// Whether a restart opens the browser's windows again, and so whether
     /// what they hold is saved.
     pub browsers: bool,
+    /// Whether a restart opens other apps' windows again.
+    pub apps: bool,
     #[serde(flatten)]
     unknown: Unknown,
 }
@@ -96,6 +98,7 @@ impl Default for Restore {
             auto: true,
             agents: true,
             browsers: true,
+            apps: true,
             unknown: Unknown::new(),
         }
     }
@@ -249,7 +252,7 @@ mod tests {
         let config = read(
             "roots = [\"~/dev\"]\n\
              [terminal]\nfont = \"mono\"\n\
-             [restore]\nbrowsers = false\napps = true\n\
+             [restore]\nbrowsers = false\nwindows = true\n\
              [sounds]\nenabled = true\nbell = { a = 1.5 }\n\
              [icons]\nsize = 2\n",
         )
@@ -262,7 +265,7 @@ mod tests {
                 "icons",
                 "roots",
                 "terminal.font",
-                "restore.apps",
+                "restore.windows",
                 "sounds.bell",
             ]
         );

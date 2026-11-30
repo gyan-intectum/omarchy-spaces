@@ -120,12 +120,22 @@ pub struct Window {
     pub fullscreen: u8,
 }
 
-/// What kind of window was saved: `"terminal": { ... }` or `"browser": { ... }`.
+/// What kind of window was saved: `"terminal": { ... }`, `"browser": { ... }`
+/// or `"app": { ... }`, by the adapter that saved it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WindowKind {
     Terminal(Terminal),
     Browser(Browser),
+    App(App),
+}
+
+/// Another app's window: the desktop entry that starts the app, and the class
+/// of its windows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct App {
+    pub entry: String,
+    pub class: String,
 }
 
 /// A terminal window's folder, any agent conversation in it, and any
@@ -151,14 +161,21 @@ impl Window {
     pub fn terminal(&self) -> Option<&Terminal> {
         match &self.kind {
             WindowKind::Terminal(terminal) => Some(terminal),
-            WindowKind::Browser(_) => None,
+            _ => None,
         }
     }
 
     pub fn browser(&self) -> Option<&Browser> {
         match &self.kind {
             WindowKind::Browser(browser) => Some(browser),
-            WindowKind::Terminal(_) => None,
+            _ => None,
+        }
+    }
+
+    pub fn app(&self) -> Option<&App> {
+        match &self.kind {
+            WindowKind::App(app) => Some(app),
+            _ => None,
         }
     }
 }

@@ -6,30 +6,54 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::{Adapter, Browser, Noted, SessionFile, desktop};
+use crate::browser::{Browser, BrowserAdapter, Noted, REGULAR, SessionFile, Window};
+use crate::desktop;
 use crate::paths;
 use crate::terminal::shell_quote;
 
-const REGULAR: u8 = 0;
 const WEB_APP: u8 = 1;
 
-pub(super) const ADAPTER: Adapter = Adapter {
-    owns: |name| data_dir(name).is_some(),
-    files: session_files,
-    read,
-    window_group: |window| {
+pub(crate) static CHROMIUM: Chromium = Chromium;
+
+pub(crate) struct Chromium;
+
+impl BrowserAdapter for Chromium {
+    fn owns_browser(&self, name: &str) -> bool {
+        data_dir(name).is_some()
+    }
+
+    fn files(&self, pid: u32) -> Vec<SessionFile> {
+        session_files(pid)
+    }
+
+    fn read(&self, file: &SessionFile) -> Vec<Noted> {
+        read(file)
+    }
+
+    fn window_group(&self, window: &Window) -> u8 {
         if web_app(&window.class).is_some() {
             WEB_APP
         } else {
             REGULAR
         }
-    },
-    web_app_site: |class| web_app(class).map(|(_, site)| site),
-    class_pattern,
-    is_class,
-    command,
-    opens_itself: opens_them_itself,
-};
+    }
+
+    fn web_app_site<'a>(&self, class: &'a str) -> Option<&'a str> {
+        web_app(class).map(|(_, site)| site)
+    }
+
+    fn class_pattern(&self, browser: &Browser) -> String {
+        class_pattern(browser)
+    }
+
+    fn browser_command(&self, browser: &Browser, launcher: &str) -> Option<String> {
+        command(browser, launcher)
+    }
+
+    fn opens_itself(&self, browser: &Browser) -> bool {
+        opens_them_itself(browser)
+    }
+}
 
 /// The ones Omarchy offers (`omarchy default browser`): their desktop entry,
 /// which starts them, and where they have their profiles. Nothing says which
@@ -68,17 +92,6 @@ fn class_pattern(browser: &Browser) -> String {
         None if browser.app => "^chrome-.+$".into(),
         None if browser.class.is_empty() => format!("^{}$", browser.name),
         None => format!("^{}$", browser.class.replace('.', "\\.")),
-    }
-}
-
-/// Whether a window of this class can be it.
-fn is_class(browser: &Browser, class: &str) -> bool {
-    match (web_app(&browser.class), web_app(class)) {
-        (Some((family, _)), Some((other, _))) => family == other,
-        (None, Some(_)) => browser.app,
-        (Some(_), None) => false,
-        (None, None) if browser.class.is_empty() => !browser.app && class == browser.name,
-        (None, None) => class == browser.class,
     }
 }
 
@@ -333,8 +346,8 @@ fn apply(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::browser;
     use super::*;
+    use crate::browser::tests::browser;
 
     fn note(id: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = u16::try_from(payload.len() + 1)
@@ -476,6 +489,19 @@ mod tests {
         ] {
             assert_eq!(web_app(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn opens_where_windows_of_its_class_do() {
+        let mut b = browser(&["https://x/"], 0);
+        assert_eq!(class_pattern(&b), "^chromium$");
+        b.class = "google-chrome".into();
+        assert_eq!(class_pattern(&b), "^google-chrome$");
+        b.app = true;
+        b.class = "brave-x.com__-Default".into();
+        assert_eq!(class_pattern(&b), "^brave-(.+__.*|[a-p]{32})-.+$");
+        b.class = String::new();
+        assert_eq!(class_pattern(&b), "^chrome-.+$");
     }
 
     #[test]

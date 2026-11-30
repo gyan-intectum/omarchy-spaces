@@ -3,11 +3,13 @@
 //! `<id>:10` on the first monitor, and as many on each other. See
 //! docs/internals/architecture.md.
 
+pub mod adapters;
 pub mod agent;
 pub mod browser;
 pub mod commands;
 pub mod config;
 pub mod context;
+pub mod desktop;
 pub mod events;
 pub mod folder;
 pub mod hypr;

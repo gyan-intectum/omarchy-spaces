@@ -229,6 +229,12 @@ impl Hypr {
         read().context("unexpected reply from Hyprland to a batch")
     }
 
+    /// A word from Hyprland's config, as `general:layout` is.
+    pub fn option_word(&self, name: &str) -> Option<String> {
+        let option: serde_json::Value = self.query(&format!("getoption {name}")).ok()?;
+        Some(option.get("str")?.as_str()?.to_string())
+    }
+
     /// A number from Hyprland's config, `None` when it has none by that name.
     pub fn option(&self, name: &str) -> Option<i32> {
         let option: serde_json::Value = self.query(&format!("getoption {name}")).ok()?;
@@ -424,11 +430,13 @@ pub fn exec_animated_on(command: &str, workspace: &str) -> String {
 }
 
 /// Has windows of a class open on `workspace`, as `name:s1:1 silent`, until
-/// `enabled` is false.
-pub fn open_class_on(class: &str, workspace: &str, enabled: bool) -> String {
+/// `enabled` is false, without taking the focus, even when they ask for it.
+/// Rules with different names can be on at once.
+pub fn open_class_on(name: &str, class: &str, workspace: &str, enabled: bool) -> String {
     format!(
-        "hl.window_rule({{ name = \"omarchy-spaces-restore\", match = {{ class = {} }}, \
-         workspace = {}, enabled = {enabled} }})",
+        "hl.window_rule({{ name = {}, match = {{ class = {} }}, \
+         workspace = {}, no_initial_focus = true, focus_on_activate = false, enabled = {enabled} }})",
+        lua_string(name),
         lua_string(class),
         lua_string(workspace)
     )
@@ -437,6 +445,15 @@ pub fn open_class_on(class: &str, workspace: &str, enabled: bool) -> String {
 /// Run a shell command.
 pub fn exec(command: &str) -> String {
     format!("hl.dsp.exec_cmd({})", lua_string(command))
+}
+
+/// Has a window drawn whole at once wherever it goes, as `exec_on` does,
+/// until `animate_again`.
+pub fn stop_animating(address: &str) -> String {
+    format!(
+        "hl.dsp.window.set_prop({{ prop = \"no_anim\", value = \"true\", window = {} }})",
+        lua_string(&format!("address:{address}"))
+    )
 }
 
 /// Lets a window placed by `exec_on` animate again, as others do. A value
