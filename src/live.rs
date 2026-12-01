@@ -117,6 +117,8 @@ pub(crate) struct Live {
     pub statuses: HashMap<String, Status>,
     /// Space-level external statuses, by space id.
     pub space_statuses: BTreeMap<String, Status>,
+    /// What the browser windows show, by address, when it's known.
+    pub browsers: HashMap<String, browser::Shown>,
 }
 
 impl Live {
@@ -520,6 +522,7 @@ pub(crate) fn live_from_with_reports(
         space_agents: BTreeMap::new(),
         statuses: HashMap::new(),
         space_statuses: BTreeMap::new(),
+        browsers: HashMap::new(),
     }
 }
 

@@ -5,7 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,6 +28,33 @@ pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     ));
     fs::write(&tmp, contents).with_context(|| format!("can't write {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("can't write {}", path.display()))
+}
+
+/// Copies a file in one step, for only you to read: as a browser's copy of
+/// its windows, which has the pages you had open, and what you typed in them.
+pub fn copy_private(from: &Path, to: &Path) -> Result<()> {
+    let data = fs::read(from).with_context(|| format!("can't read {}", from.display()))?;
+    write_private(to, &data)
+}
+
+/// Writes a file in one step, for only you to read, as `copy_private` does.
+pub fn write_private(to: &Path, data: &[u8]) -> Result<()> {
+    let dir = to.parent().expect("a file lives in a directory");
+    fs::create_dir_all(dir).with_context(|| format!("can't create {}", dir.display()))?;
+    let tmp = dir.join(format!(
+        ".{}.{}",
+        to.file_name().unwrap().to_string_lossy(),
+        std::process::id()
+    ));
+    File::options()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut file| file.write_all(data))
+        .with_context(|| format!("can't write {}", tmp.display()))?;
+    fs::rename(&tmp, to).with_context(|| format!("can't write {}", to.display()))
 }
 
 /// Reads a state file, empty when it doesn't exist yet.

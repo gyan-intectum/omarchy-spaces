@@ -5,13 +5,17 @@
 //! - Told by their token (`TokenLane`): all start at once, on `HIDDEN`.
 //! - Told by their class (`ClassLane`): one at a time for each class pattern,
 //!   on a hidden workspace of the pattern's own, under a window rule for it.
+//! - Told by their title (`TitleLane`): one start for all those with the same
+//!   command, one start at a time for each class pattern, on a hidden
+//!   workspace of the pattern's own, under a window rule for it, each told by
+//!   the first title it shows.
 //!
 //! The engine only starts windows and matches them. What becomes of a place
 //! once it's filled or given up on is the caller's (`run`): `match_window`
 //! says which place a window is for, and `start` and `check` which places it
 //! gave up on.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -28,6 +32,11 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a class lane waits for extra windows from one start while it still
 /// has queued places with an identical `Launch`.
 const SETTLE: Duration = Duration::from_millis(500);
+
+/// How long a title lane keeps its rule once its windows are all in place: an
+/// app that opens its last windows itself asks for one to be focused soon
+/// after, which the rule keeps from taking you away.
+const ACTIVATE_SETTLE: Duration = Duration::from_secs(5);
 
 /// Coordinates of one saved window slot: `(space_index, window_index)`.
 pub(super) type PlaceId = (usize, usize);
@@ -68,6 +77,9 @@ pub(super) struct OpenedWindow {
     pub(super) address: String,
     pub(super) workspace: String,
     pub(super) token: Option<String>,
+    /// The title of the page it shows, if a browser tells, for those told by
+    /// their title.
+    pub(super) page: Option<String>,
 }
 
 /// Result of matching a newly opened window against planned places.
@@ -94,6 +106,7 @@ pub(super) struct Lanes<'a> {
     known: Vec<Known>,
     tokens: TokenLane,
     classes: Vec<ClassLane>,
+    titles: Vec<TitleLane>,
 }
 
 impl<'a> Lanes<'a> {
@@ -101,8 +114,11 @@ impl<'a> Lanes<'a> {
     /// class lane's rule on before anything starts.
     pub(super) fn new(hypr: &'a Hypr, starts: Vec<Start>) -> Self {
         let known = known_of(&starts);
-        let (tokens, mut classes) = sort(starts);
+        let (tokens, mut classes, mut titles) = sort(starts);
         for lane in &mut classes {
+            lane.set_rule(hypr, true);
+        }
+        for lane in &mut titles {
             lane.set_rule(hypr, true);
         }
         Self {
@@ -110,6 +126,7 @@ impl<'a> Lanes<'a> {
             known,
             tokens,
             classes,
+            titles,
         }
     }
 
@@ -119,6 +136,9 @@ impl<'a> Lanes<'a> {
         let mut gave_up = self.tokens.start_all(self.hypr, now);
         for lane in &mut self.classes {
             gave_up.extend(lane.start_next(self.hypr, now));
+        }
+        for lane in &mut self.titles {
+            gave_up.extend(lane.start(self.hypr, now));
         }
         gave_up
     }
@@ -130,6 +150,9 @@ impl<'a> Lanes<'a> {
         for lane in &mut self.classes {
             gave_up.extend(lane.check(self.hypr, now));
         }
+        for lane in &mut self.titles {
+            gave_up.extend(lane.check(self.hypr, now));
+        }
         gave_up
     }
 
@@ -139,6 +162,7 @@ impl<'a> Lanes<'a> {
             .due()
             .into_iter()
             .chain(self.classes.iter().filter_map(ClassLane::due))
+            .chain(self.titles.iter().filter_map(TitleLane::due))
             .min()
     }
 
@@ -151,11 +175,27 @@ impl<'a> Lanes<'a> {
     /// Which place a window that opened is for (`match_window`). A place it
     /// matches is no longer waited for.
     pub(super) fn match_window(&mut self, window: &OpenedWindow, now: Instant) -> Matched {
+        let lane = self
+            .titles
+            .iter_mut()
+            .find(|lane| lane.workspace == window.workspace);
+        if let Some(lane) = lane {
+            return lane.opened(&window.address, window.page.as_deref());
+        }
         let matched = match_window(window, &mut self.known, &mut self.classes, now);
         if let Matched::Place(place) = matched {
             self.tokens.take(place);
         }
         matched
+    }
+
+    /// Which place a window that now shows the page titled `page` is for, if
+    /// it's told by its title and showed no page before.
+    pub(super) fn retitled(&mut self, address: &str, page: &str) -> Matched {
+        self.titles
+            .iter_mut()
+            .find(|lane| lane.waiting.contains(address))
+            .map_or(Matched::Unmatched, |lane| lane.opened(address, Some(page)))
     }
 }
 
@@ -176,14 +216,19 @@ impl Drop for Lanes<'_> {
         for lane in &mut self.classes {
             lane.set_rule(self.hypr, false);
         }
+        for lane in &mut self.titles {
+            lane.set_rule(self.hypr, false);
+        }
     }
 }
 
-/// Splits `starts` by how their windows are told apart: by their token, or
-/// by their class, with a lane for each class pattern.
-fn sort(starts: Vec<Start>) -> (TokenLane, Vec<ClassLane>) {
+/// Splits `starts` by how their windows are told apart: by their token, by
+/// their class, with a lane for each class pattern, or by their title, with a
+/// lane for each class pattern holding a start for each command.
+fn sort(starts: Vec<Start>) -> (TokenLane, Vec<ClassLane>, Vec<TitleLane>) {
     let mut tokens = TokenLane::default();
     let mut classes: Vec<ClassLane> = Vec::new();
+    let mut titles: Vec<TitleLane> = Vec::new();
     for start in starts {
         let pattern = match start.launch.identity() {
             Identity::Token => {
@@ -191,11 +236,41 @@ fn sort(starts: Vec<Start>) -> (TokenLane, Vec<ClassLane>) {
                 continue;
             }
             Identity::Class(pattern) => pattern.clone(),
+            Identity::Title(pattern, title) => {
+                let place = (start.place, title.to_string());
+                let lane = match titles.iter().position(|lane| lane.pattern == *pattern) {
+                    Some(i) => &mut titles[i],
+                    None => {
+                        let idx = classes.len() + titles.len() + 1;
+                        titles.push(TitleLane {
+                            pattern: pattern.clone(),
+                            workspace: format!("{HIDDEN}-{idx}"),
+                            rule_name: format!("{RESTORE_RULE_PREFIX}{idx}"),
+                            rule_on: false,
+                            queued: VecDeque::new(),
+                            places: Vec::new(),
+                            started_at: None,
+                            done_at: None,
+                            waiting: HashSet::new(),
+                        });
+                        titles.last_mut().expect("just pushed")
+                    }
+                };
+                match lane
+                    .queued
+                    .iter_mut()
+                    .find(|(command, _)| *command == start.command)
+                {
+                    Some((_, places)) => places.push(place),
+                    None => lane.queued.push_back((start.command, vec![place])),
+                }
+                continue;
+            }
         };
         match classes.iter_mut().find(|lane| lane.pattern == pattern) {
             Some(lane) => lane.queued.push_back(start),
             None => {
-                let idx = classes.len() + 1;
+                let idx = classes.len() + titles.len() + 1;
                 classes.push(ClassLane {
                     pattern,
                     workspace: format!("{HIDDEN}-{idx}"),
@@ -207,7 +282,7 @@ fn sort(starts: Vec<Start>) -> (TokenLane, Vec<ClassLane>) {
             }
         }
     }
-    (tokens, classes)
+    (tokens, classes, titles)
 }
 
 /// Decides which planned place a newly opened window belongs to:
@@ -387,19 +462,14 @@ impl ClassLane {
     }
 
     fn set_rule(&mut self, hypr: &Hypr, enabled: bool) {
-        if self.rule_on == enabled {
-            return;
-        }
-        let rule = hypr::open_class_on(
+        set_rule(
+            hypr,
             &self.rule_name,
-            self.pattern.as_regex(),
-            &format!("{} silent", self.workspace),
+            &self.pattern,
+            &self.workspace,
             enabled,
+            &mut self.rule_on,
         );
-        match hypr.eval(&rule) {
-            Ok(()) => self.rule_on = enabled,
-            Err(e) => eprintln!("space: warning: {e:#}"),
-        }
     }
 
     /// Starts the next queued place, unless one is in flight. Done, it turns
@@ -471,6 +541,149 @@ impl ClassLane {
         } else {
             Some(last)
         }
+    }
+}
+
+/// The lane of a class pattern, for apps that open their last windows
+/// themselves: its own hidden workspace, its own Hyprland rule for the
+/// pattern, and one start at a time (as of a browser's profiles, whose
+/// windows' titles may be alike), each window that opens told by the first
+/// title it shows. A window that first shows no title of its places is left
+/// to the safety net.
+pub(super) struct TitleLane {
+    pattern: ClassPattern,
+    workspace: String,
+    rule_name: String,
+    rule_on: bool,
+    /// The starts still to make, each its command and its places.
+    queued: VecDeque<(String, Vec<(PlaceId, String)>)>,
+    /// The places of the start made not yet filled, each with the title its
+    /// window first shows.
+    places: Vec<(PlaceId, String)>,
+    started_at: Option<Instant>,
+    /// When its last start had filled its places or had its time.
+    done_at: Option<Instant>,
+    /// Windows that opened showing no page yet.
+    waiting: HashSet<String>,
+}
+
+impl TitleLane {
+    fn set_rule(&mut self, hypr: &Hypr, enabled: bool) {
+        set_rule(
+            hypr,
+            &self.rule_name,
+            &self.pattern,
+            &self.workspace,
+            enabled,
+            &mut self.rule_on,
+        );
+    }
+
+    fn start(&mut self, hypr: &Hypr, now: Instant) -> Vec<GaveUp> {
+        if self.started_at.is_some() {
+            return Vec::new();
+        }
+        self.start_next(hypr, now)
+    }
+
+    /// Makes the next start, once the last has filled its places or had its
+    /// time. Done, it lifts its rule after `ACTIVATE_SETTLE`.
+    fn start_next(&mut self, hypr: &Hypr, now: Instant) -> Vec<GaveUp> {
+        let mut gave_up = Vec::new();
+        // A window of the last start yet to show a page isn't one of these.
+        self.waiting.clear();
+        while let Some((command, places)) = self.queued.pop_front() {
+            self.places = places;
+            if let Err(e) = hypr.dispatch(&hypr::exec(&command)) {
+                eprintln!("space: warning: {e:#}");
+                gave_up.extend(self.give_up(Why::NotStarted));
+                continue;
+            }
+            self.started_at = Some(now);
+            return gave_up;
+        }
+        self.done_at.get_or_insert(now);
+        gave_up
+    }
+
+    /// The place of a window of its that opened, or now shows `page`: the
+    /// first page it shows tells it.
+    fn opened(&mut self, address: &str, page: Option<&str>) -> Matched {
+        let Some(page) = page else {
+            self.waiting.insert(address.to_string());
+            return Matched::Unmatched;
+        };
+        self.waiting.remove(address);
+        let Some(i) = self.places.iter().position(|(_, title)| title == page) else {
+            return Matched::Unmatched;
+        };
+        Matched::Place(self.places.remove(i).0)
+    }
+
+    fn check(&mut self, hypr: &Hypr, now: Instant) -> Vec<GaveUp> {
+        let Some(at) = self.started_at else {
+            return Vec::new();
+        };
+        if let Some(done) = self.done_at {
+            if now >= done + ACTIVATE_SETTLE {
+                self.set_rule(hypr, false);
+            }
+            return Vec::new();
+        }
+        let mut gave_up = Vec::new();
+        if !self.places.is_empty() {
+            if now < at + OPEN_TIMEOUT {
+                return gave_up;
+            }
+            gave_up = self.give_up(Why::TimedOut);
+        }
+        gave_up.extend(self.start_next(hypr, now));
+        gave_up
+    }
+
+    fn give_up(&mut self, why: Why) -> Vec<GaveUp> {
+        self.places
+            .drain(..)
+            .map(|(place, _)| GaveUp { place, why })
+            .collect()
+    }
+
+    fn due(&self) -> Option<Instant> {
+        let at = self.started_at?;
+        if let Some(done) = self.done_at {
+            self.rule_on.then_some(done + ACTIVATE_SETTLE)
+        } else if !self.places.is_empty() {
+            Some(at + OPEN_TIMEOUT)
+        } else if !self.queued.is_empty() {
+            Some(at)
+        } else {
+            None
+        }
+    }
+}
+
+/// Turns the rule that opens windows of `pattern` on `workspace` on or off,
+/// noting in `on` whether it is.
+fn set_rule(
+    hypr: &Hypr,
+    name: &str,
+    pattern: &ClassPattern,
+    workspace: &str,
+    enabled: bool,
+    on: &mut bool,
+) {
+    if *on == enabled {
+        return;
+    }
+    let rule = hypr::open_class_on(
+        name,
+        pattern.as_regex(),
+        &format!("{workspace} silent"),
+        enabled,
+    );
+    match hypr.eval(&rule) {
+        Ok(()) => *on = enabled,
+        Err(e) => eprintln!("space: warning: {e:#}"),
     }
 }
 
@@ -552,6 +765,7 @@ mod tests {
             address: address.into(),
             workspace: lane.workspace.clone(),
             token: token.map(str::to_string),
+            page: None,
         }
     }
 
@@ -567,7 +781,7 @@ mod tests {
             terminal,
             browser("https://b/"),
         ]);
-        let (tokens, classes) = sort(starts);
+        let (tokens, classes, _) = sort(starts);
         let told_by_token: Vec<PlaceId> = tokens.queued.iter().map(|s| s.place).collect();
         assert_eq!(told_by_token, [(0, 0), (0, 2)]);
         assert_eq!(classes.len(), 1, "one lane for chromium's class");
@@ -587,7 +801,7 @@ mod tests {
             browser("https://b/"),
         ]);
         let mut known = known_of(&starts);
-        let (_, mut lanes) = sort(starts);
+        let (_, mut lanes, _) = sort(starts);
         assert_eq!(lanes.len(), 2);
 
         let now = Instant::now();
@@ -634,6 +848,45 @@ mod tests {
     }
 
     #[test]
+    fn tells_the_windows_of_one_start_by_the_first_page_each_shows() {
+        let reopens = |title: &str| Launch::Reopens {
+            argv: vec!["firefox".into()],
+            class: ClassPattern::exact("firefox"),
+            title: title.into(),
+        };
+        let commands = ["firefox", "firefox --profile b", "firefox"];
+        let starts: Vec<Start> =
+            starts_for(vec![reopens("Mail"), reopens("Mail"), reopens("Docs")])
+                .into_iter()
+                .zip(commands)
+                .map(|(start, command)| Start {
+                    command: command.into(),
+                    ..start
+                })
+                .collect();
+        let (tokens, classes, mut titles) = sort(starts);
+        assert!(tokens.queued.is_empty() && classes.is_empty());
+        assert_eq!(titles.len(), 1, "one lane for firefox's class");
+        let lane = &mut titles[0];
+        assert_eq!(lane.queued.len(), 2, "a start for each command, in turn");
+        // As if started.
+        lane.places = lane.queued.pop_front().unwrap().1;
+
+        assert_eq!(lane.opened("0x1", Some("Docs")), Matched::Place((0, 2)));
+        // On no page yet, then on its first, then loaded.
+        assert_eq!(lane.opened("0x2", None), Matched::Unmatched);
+        assert!(lane.waiting.contains("0x2"));
+        assert_eq!(lane.opened("0x2", Some("Mail")), Matched::Place((0, 0)));
+        assert!(lane.places.is_empty());
+        // One it had no place for.
+        assert_eq!(lane.opened("0x3", Some("News")), Matched::Unmatched);
+        assert_eq!(lane.give_up(Why::TimedOut), []);
+        assert_eq!(lane.due(), None, "not started");
+        lane.started_at = Some(Instant::now());
+        assert!(lane.due().is_some(), "the next start is due");
+    }
+
+    #[test]
     fn an_earlier_starts_late_window_never_takes_the_place_in_flight() {
         let starts = starts_for(vec![
             browser("https://a/"),
@@ -641,7 +894,7 @@ mod tests {
             browser("https://a/"),
         ]);
         let mut known = known_of(&starts);
-        let (_, mut lanes) = sort(starts);
+        let (_, mut lanes, _) = sort(starts);
         let now = Instant::now();
 
         // A's window opens and claims its place; nothing queued is

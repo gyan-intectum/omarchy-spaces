@@ -90,6 +90,10 @@ pub fn watch(sounds: bool) -> Result<()> {
     let mut saver = session::Saver::new(&state_dir, &hypr.instance)
         .inspect_err(|e| eprintln!("space: warning: {e:#}"))
         .ok();
+    // Browser windows that showed a new tab since their browser last noted
+    // them, with what it noted: taken to have more than one tab until it
+    // notes them again, so their tabs on the bar say so at once.
+    let mut new_tabs: HashMap<String, browser::Shown> = HashMap::new();
     // What the browser's windows hold, from before this watch to start with.
     let mut browsers = Browsers::new(
         saver
@@ -221,6 +225,8 @@ pub fn watch(sounds: bool) -> Result<()> {
             |window| reports_by_window.get(&window.address)?.clone(),
         );
         live.apply_kitty(&snapshot, &kitty);
+        live.browsers = browsers.shown();
+        count_new_tabs(&mut new_tabs, &mut live.browsers, &snapshot.space_windows);
         let reports = status::read_reports(&status_dir, true);
         live.apply_reports(&snapshot, &reports, true);
         turns.follow(live.agents_mut());
@@ -308,10 +314,14 @@ pub fn watch(sounds: bool) -> Result<()> {
         );
         // Unlocked before printing, which waits for the reader.
         drop(store);
-        if let Some(saver) = &mut saver
-            && let Err(e) = saver.update(session, Instant::now())
-        {
-            eprintln!("space: warning: {e:#}");
+        if let Some(saver) = &mut saver {
+            let browsers = session.browsers();
+            match saver.update(session, Instant::now()) {
+                // What the browsers hold is kept along with what's saved.
+                Ok(true) => browser::keep(&browsers, &session::current_browsers(&state_dir)),
+                Ok(false) => {}
+                Err(e) => eprintln!("space: warning: {e:#}"),
+            }
         }
         if let Some(hub) = &hub {
             hub.publish(events::State::of(&snapshot, &live, &rows, restoring));
@@ -542,9 +552,71 @@ fn replaced() -> bool {
         .is_ok_and(|exe| exe.to_string_lossy().ends_with(" (deleted)"))
 }
 
+/// Has the browser windows in `shown` that show a new tab, which their browser
+/// hasn't noted yet, count more than one tab until it notes them again.
+/// `new_tabs` holds them between calls, with what was noted of each.
+fn count_new_tabs(
+    new_tabs: &mut HashMap<String, browser::Shown>,
+    shown: &mut HashMap<String, browser::Shown>,
+    windows: &[live::SpaceWindow],
+) {
+    new_tabs.retain(|address, _| shown.contains_key(address));
+    for window in windows {
+        let Some(shown) = shown.get_mut(&window.address) else {
+            continue;
+        };
+        if browser::page_title(&window.class, &window.title).is_none() {
+            new_tabs.insert(window.address.clone(), shown.clone());
+        } else if new_tabs.get(&window.address) != Some(shown) {
+            new_tabs.remove(&window.address);
+        }
+        if new_tabs.contains_key(&window.address) {
+            shown.tabs = shown.tabs.max(2);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Rect;
+
+    #[test]
+    fn counts_a_browser_window_on_a_new_tab_as_having_more() {
+        let window = |title: &str| live::SpaceWindow {
+            address: "0x1".into(),
+            place: terminal::Place {
+                pid: 1,
+                nth: 0,
+                of: 1,
+            },
+            space: "s1".into(),
+            tab: Some(1),
+            class: "firefox".into(),
+            title: title.into(),
+            rect: Rect::default(),
+            floating: false,
+            fullscreen: 0,
+            grouped: Vec::new(),
+            focus: 0,
+        };
+        let noted = |title: &str| browser::Shown {
+            tabs: 1,
+            title: title.into(),
+        };
+        let page = window("Docs — Default — Mozilla Firefox");
+        let blank = window("Mozilla Firefox");
+        let mut new_tabs = HashMap::new();
+        let mut count = |window: &live::SpaceWindow, noted: browser::Shown| {
+            let mut shown = HashMap::from([("0x1".to_string(), noted)]);
+            count_new_tabs(&mut new_tabs, &mut shown, std::slice::from_ref(window));
+            shown["0x1"].tabs
+        };
+        assert_eq!(count(&page, noted("Docs")), 1);
+        assert_eq!(count(&blank, noted("Docs")), 2, "on a new tab");
+        assert_eq!(count(&page, noted("Docs")), 2, "until it's noted again");
+        assert_eq!(count(&page, noted("Next")), 1);
+    }
 
     #[test]
     fn sorts_events_by_what_they_change() {

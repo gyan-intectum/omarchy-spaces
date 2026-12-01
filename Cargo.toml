@@ -28,6 +28,7 @@ anyhow = "1.0.105"
 bellwether = "0.1.2"
 clap = { version = "4.6.9", features = ["derive"] }
 libc = "0.2"
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-decode"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 space-session = { path = "sessions/sdk" }

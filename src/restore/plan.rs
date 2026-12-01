@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+#[cfg(test)]
+use crate::browser::Noted;
 use crate::browser::{Browser, BrowserAdapter, ClassPattern};
 use crate::desktop;
 use crate::folder::Folder;
@@ -42,6 +44,14 @@ pub(crate) enum Launch {
     },
     /// `uwsm-app -- <id>.desktop`.
     DesktopEntry { id: String, class: ClassPattern },
+    /// `uwsm-app -- <argv...>` starting an app that opens its last windows
+    /// itself, once for all of them: this one, the window first titled
+    /// `title`.
+    Reopens {
+        argv: Vec<String>,
+        class: ClassPattern,
+        title: String,
+    },
 }
 
 /// How the window a launch opens is told apart from others. The matching
@@ -55,6 +65,9 @@ pub(super) enum Identity<'a> {
     /// running, without the token, so it's told by its class: launches of a
     /// class start one at a time.
     Class(&'a ClassPattern),
+    /// One start opens the windows of every launch with the same command,
+    /// each told by the first title it shows, under its class.
+    Title(&'a ClassPattern, &'a str),
 }
 
 impl Launch {
@@ -65,6 +78,7 @@ impl Launch {
             Launch::App { class, .. } | Launch::DesktopEntry { class, .. } => {
                 Identity::Class(class)
             }
+            Launch::Reopens { class, title, .. } => Identity::Title(class, title),
         }
     }
 }
@@ -239,7 +253,21 @@ fn plan_browser(browser: &Browser, env: &PlanEnv<'_>) -> Result<Launch, Skip> {
         return Err(Skip::NoDesktopEntry(browser.name.clone()));
     };
     if env.browser_opens_itself(adapter, browser) {
-        return Err(Skip::OpensItself(browser.name.clone()));
+        // Started once for all its windows, each told by the title it first
+        // shows, as its browser noted it.
+        let start = adapter.start(browser, env.entries);
+        let reopened = adapter
+            .restoring(browser)
+            .into_iter()
+            .find(|noted| noted.browser.urls == browser.urls);
+        let (Some(argv), Some(noted)) = (start, reopened) else {
+            return Err(Skip::OpensItself(browser.name.clone()));
+        };
+        return Ok(Launch::Reopens {
+            argv,
+            class: adapter.class_pattern(browser),
+            title: noted.title,
+        });
     }
     let Some(argv) = adapter.browser_command(browser, env.entries) else {
         return Err(Skip::NoDesktopEntry(browser.name.clone()));
@@ -339,6 +367,15 @@ pub(super) fn launch_command(
                     terminal::command_in(&cmd, dir, &env)
                 }
             }
+        }
+        Launch::Reopens { argv, .. } => {
+            let launcher = if has_uwsm_app {
+                "exec setsid uwsm-app --"
+            } else {
+                "exec"
+            };
+            let quoted: Vec<String> = argv.iter().map(|a| terminal::shell_quote(a)).collect();
+            format!("{launcher} {}", quoted.join(" "))
         }
         Launch::App { argv, cwd, .. } => {
             let launcher = if has_uwsm_app {
@@ -509,6 +546,94 @@ mod tests {
         assert_eq!(
             plan(&browser_win, &env_self),
             Err(Skip::OpensItself("chromium".into()))
+        );
+    }
+
+    /// A browser that opens its last windows itself, noted as one on
+    /// `https://a/` titled `A`.
+    struct Reopener;
+
+    impl BrowserAdapter for Reopener {
+        fn owns_browser(&self, name: &str) -> bool {
+            name == "reopener"
+        }
+        fn owns_window_class(&self, class: &str) -> bool {
+            class == "reopener"
+        }
+        fn session_files(&self, _pid: u32) -> Vec<crate::browser::SessionFile> {
+            Vec::new()
+        }
+        fn read_session(&self, _file: &crate::browser::SessionFile) -> Vec<Noted> {
+            Vec::new()
+        }
+        fn window_group(&self, _window: &crate::browser::Window) -> u8 {
+            0
+        }
+        fn web_app_site<'a>(&self, _class: &'a str) -> Option<&'a str> {
+            None
+        }
+        fn class_pattern(&self, _browser: &Browser) -> ClassPattern {
+            ClassPattern::exact("reopener")
+        }
+        fn browser_command(&self, _: &Browser, _: &desktop::Entries) -> Option<Vec<String>> {
+            Some(vec!["reopener".into(), "--new-window".into()])
+        }
+        fn opens_itself(&self, _browser: &Browser) -> bool {
+            true
+        }
+        fn restoring(&self, browser: &Browser) -> Vec<Noted> {
+            let browser = Browser {
+                urls: vec!["https://a/".into()],
+                ..browser.clone()
+            };
+            vec![Noted {
+                id: 0,
+                browser,
+                title: "A".into(),
+            }]
+        }
+        fn start(&self, _: &Browser, _: &desktop::Entries) -> Option<Vec<String>> {
+            Some(vec!["reopener".into()])
+        }
+    }
+
+    #[test]
+    fn plans_one_start_for_a_browser_that_opens_its_windows_itself() {
+        let entries = test_entries();
+        let mut env = test_plan_env(&entries, &[]);
+        env.browsers = &[&Reopener];
+        env.opens_itself = None;
+        let window = |url: &str| session::Window {
+            tab: 1,
+            kind: session::WindowKind::Browser(Browser {
+                name: "reopener".into(),
+                class: "reopener".into(),
+                profile: None,
+                app: false,
+                urls: vec![url.into()],
+                tab: 0,
+            }),
+            address: String::new(),
+            floating: None,
+            fullscreen: 0,
+        };
+        let planned = plan(&window("https://a/"), &env).unwrap();
+        assert_eq!(
+            planned.launch,
+            Launch::Reopens {
+                argv: vec!["reopener".into()],
+                class: ClassPattern::exact("reopener"),
+                title: "A".into(),
+            }
+        );
+        assert_eq!(
+            launch_command(&planned.launch, "s1", "tok", true),
+            "exec setsid uwsm-app -- 'reopener'"
+        );
+        assert_eq!(
+            plan(&window("https://b/"), &env),
+            Err(Skip::OpensItself("reopener".into())),
+            "not among the windows it opens"
         );
     }
 

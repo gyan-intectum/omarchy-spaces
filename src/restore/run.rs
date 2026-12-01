@@ -1,12 +1,13 @@
 //! `space restore`: plans every saved window, opens placeholders, starts the
 //! lanes, and feeds each window that opens to its place until all are done.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
+use crate::browser;
 use crate::commands::{fresh_space, session_workspace};
 use crate::config::Config;
 use crate::desktop;
@@ -65,6 +66,13 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
     let _running = Running::mark(&paths::restoring_file());
 
     let entries = desktop::Entries::load();
+    // Given back the copies of their windows kept as they were saved, for
+    // those started to open them themselves.
+    browser::put_back(
+        &session.browsers(),
+        &session::previous_browsers(&state_dir),
+        &entries,
+    );
     let plan_env = PlanEnv::live(&entries);
     let has_uwsm_app = plan_env.has_uwsm_app;
 
@@ -115,6 +123,9 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
     let start = hypr.active_workspace()?;
     let events = hypr.events()?;
     let mut opened: HashSet<String> = HashSet::new();
+    // The class of each window that opened, to tell the pages they go on to
+    // show.
+    let mut classes: HashMap<String, String> = HashMap::new();
     let mut landed = false;
 
     // Open translucent icon placeholders for all planned slots from one `qs -p`
@@ -225,6 +236,17 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
                 continue;
             }
         };
+        if let Some((address, title)) = window_retitled(&event) {
+            let page = classes
+                .get(&address)
+                .and_then(|class| browser::page_title(class, &title));
+            if let Some(page) = page
+                && let Matched::Place((s, n)) = lanes.retitled(&address, &page)
+            {
+                spaces[s].finish_slot(&hypr, n, Some(address), &mut opened, waiting_placeholders);
+            }
+            continue;
+        }
         let Some((address, workspace, class, title)) = window_opened(&event) else {
             continue;
         };
@@ -255,8 +277,10 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
             }
             continue;
         }
+        classes.insert(address.clone(), class.clone());
         let opened_win = OpenedWindow {
             token: token_of(&hypr, &address),
+            page: browser::page_title(&class, &title),
             address,
             workspace,
         };
@@ -295,6 +319,7 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
     }
 
     bring_out_late(&hypr, &mut spaces, &mut opened);
+    session::forget_previous_browsers(&state_dir)?;
     let count = spaces.len();
     let plural = if count == 1 { "" } else { "s" };
     println!("Restored {count} space{plural}");
@@ -403,4 +428,25 @@ pub(super) fn window_opened(event: &str) -> Option<(String, String, String, Stri
     let class = fields.next()?.to_string();
     let title = fields.next().unwrap_or_default().to_string();
     Some((address, on, class, title))
+}
+
+/// The address and new title of a window that an event says was retitled.
+fn window_retitled(event: &str) -> Option<(String, String)> {
+    let (address, title) = event.strip_prefix("windowtitlev2>>")?.split_once(',')?;
+    let address = format!("0x{}", address.trim_start_matches("0x"));
+    Some((address, title.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_retitled_window() {
+        assert_eq!(
+            window_retitled("windowtitlev2>>55a4,Inbox, 2 — Mozilla Firefox"),
+            Some(("0x55a4".into(), "Inbox, 2 — Mozilla Firefox".into()))
+        );
+        assert_eq!(window_retitled("windowtitle>>55a4"), None);
+    }
 }

@@ -1,0 +1,5 @@
+/* The tab bar shows only when a window has more than one tab, which Ctrl+T
+   or "Open Link in New Tab" still make. */
+#TabsToolbar:not(:has(.tabbrowser-tab ~ .tabbrowser-tab)) {
+  visibility: collapse;
+}

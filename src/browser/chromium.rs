@@ -6,11 +6,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::{Browser, BrowserAdapter, ClassPattern, Noted, SessionFile, Window};
+use super::{Browser, BrowserAdapter, ClassPattern, Noted, REGULAR, SessionFile, Window};
 use crate::desktop;
 use crate::paths;
 
-const REGULAR: u8 = 0;
 const WEB_APP: u8 = 1;
 
 pub static CHROMIUM: Chromium = Chromium;
@@ -193,13 +192,16 @@ fn arguments(browser: &Browser) -> Option<Vec<String>> {
         let shown = urls.remove(i);
         urls.insert(0, shown);
     }
-    let first = *urls.first()?;
+    // None of its pages can be opened: nothing to open.
+    if urls.is_empty() && !browser.urls.is_empty() {
+        return None;
+    }
     let mut args = Vec::new();
     if let Some(profile) = &browser.profile {
         args.push(format!("--profile-directory={profile}"));
     }
     if browser.app {
-        args.push(format!("--app={first}"));
+        args.push(format!("--app={}", urls.first()?));
     } else {
         args.push("--new-window".into());
         args.extend(urls.into_iter().cloned());
@@ -518,6 +520,11 @@ mod tests {
             ["--profile-directory=Default", "--app=https://b/"]
         );
         assert_eq!(arguments(&browser(&["javascript:x"], 0)), None);
+        assert_eq!(
+            arguments(&browser(&[], 0)).unwrap(),
+            ["--profile-directory=Default", "--new-window"],
+            "a new one"
+        );
         let entries = desktop::Entries::from_entries([
             desktop::Entry {
                 id: "chromium".into(),

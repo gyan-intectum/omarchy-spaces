@@ -10,6 +10,7 @@ How to use Spaces.
 - [Keys](guide/keys.md): every action you can bind
 - [Agent status](guide/agent-status.md): the dots and sounds
 - [Restoring your spaces](guide/restore.md): what comes back after a restart, and what's saved
+- [Browser](guide/browser.md): a browser window in each space's own browser and profile
 - [Rex](guide/rex.md): set up Rex so your terminals follow you to your phone or another computer
 - [Configuration](guide/configuration.md): every setting
 - [Command line](guide/cli.md): every `space` command, and JSON for scripts

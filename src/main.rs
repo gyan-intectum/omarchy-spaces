@@ -143,6 +143,13 @@ enum Cmd {
         #[arg(last = true, value_name = "CMD")]
         command: Vec<String>,
     },
+    /// Open a browser window in the browser and profile of the space you are
+    /// in: its most recently focused browser window's, else those it last had,
+    /// else Omarchy's default browser.
+    Browser {
+        /// Open this page in it.
+        url: Option<String>,
+    },
     /// Stream space, tab, focus, and agent-status changes as NDJSON lines.
     /// Strictly read-only, safe for scripts, hooks, and agents.
     Events {
@@ -533,6 +540,7 @@ fn main() -> ExitCode {
             exec,
             command,
         }),
+        Cmd::Browser { url } => commands::open_browser(url),
         Cmd::Events { types, no_snapshot } => events::events(types, no_snapshot),
         Cmd::Watch { sounds } => watch::watch(sounds),
         Cmd::Shell {

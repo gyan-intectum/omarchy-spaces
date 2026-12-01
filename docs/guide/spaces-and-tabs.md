@@ -16,7 +16,7 @@ A **space** holds one piece of work. Each space has its own **tabs**, and each t
 
 **Opening.** Click `+` after the tabs. The tab opens with a terminal in the space's folder; in `home`, it opens empty.
 
-**Naming.** A tab is named after its most recently focused window: a terminal by what it's running (`claude`, `nvim`), or by its folder when it's at its prompt, and any other app by its name. Double-click a tab, or right-click it and choose Rename, to name it yourself. It keeps that name whatever runs in it, until you clear it with an empty name or close the tab. `home`'s tabs show just their numbers, as Omarchy's workspaces do, until you name one.
+**Naming.** A tab is named after its most recently focused window: a terminal by what it's running (`claude`, `nvim`), or by its folder when it's at its prompt, a Firefox window with one tab by the title of the page it shows, and any other app by its name, as is a Firefox window with more tabs. Firefox's tabs are known from what it saves of them, every 15 seconds or so, but a window opening a new tab is named Firefox at once. Double-click a tab, or right-click it and choose Rename, to name it yourself. It keeps that name whatever runs in it, until you clear it with an empty name or close the tab. `home`'s tabs show just their numbers, as Omarchy's workspaces do, until you name one.
 
 **Moving.** Drag a tab along the bar to move it among its space's tabs. The space keeps the numbers its tabs have: what's on them moves along, and you stay on the tab you're on. (Dragging the tabs' `+` moves the whole widget on the bar.)
 

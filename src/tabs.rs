@@ -95,7 +95,18 @@ fn tab(space: &str, key: u8, snapshot: &Snapshot, live: &Live, row: Option<&Row>
             .terminals
             .iter()
             .find(|t| t.address == last_used.address);
-        Some(terminal.map_or_else(|| app_name(&last_used.class), |t| t.label.clone()))
+        // A browser window whose tabs aren't known is taken for one with one.
+        let one_tab = live
+            .browsers
+            .get(&last_used.address)
+            .is_none_or(|shown| shown.tabs == 1);
+        let app = || {
+            one_tab
+                .then(|| browser::page_title(&last_used.class, &last_used.title))
+                .flatten()
+                .unwrap_or_else(|| app_name(&last_used.class))
+        };
+        Some(terminal.map_or_else(app, |t| t.label.clone()))
     };
     Tab {
         id: name::tab_id(space, key),
@@ -135,7 +146,60 @@ fn app_name(class: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::live::Screen;
+    use crate::browser::Shown;
+    use crate::layout::Rect;
+    use crate::live::{Screen, SpaceWindow};
+    use crate::terminal::Place;
+
+    #[test]
+    fn names_a_browser_window_after_its_page_only_with_one_tab() {
+        let mut snapshot = Snapshot::default();
+        snapshot.space_windows.push(SpaceWindow {
+            address: "0x1".into(),
+            place: Place {
+                pid: 1,
+                nth: 0,
+                of: 1,
+            },
+            space: "s1".into(),
+            tab: Some(1),
+            class: "firefox".into(),
+            title: "Docs — Default — Mozilla Firefox".into(),
+            rect: Rect::default(),
+            floating: false,
+            fullscreen: 0,
+            grouped: Vec::new(),
+            focus: 0,
+        });
+        let row = Row {
+            id: "s1".into(),
+            label: "s1".into(),
+            named: false,
+            icon: None,
+            meta: BTreeMap::new(),
+            folder: None,
+            active: true,
+            windows: Some(1),
+            workspaces: None,
+            last: 1,
+            left_at: 0,
+            terminals: Vec::new(),
+            status: None,
+            tabs: BTreeMap::new(),
+        };
+        let mut live = Live::default();
+        let label = |live: &Live| tab("s1", 1, &snapshot, live, Some(&row)).label;
+        // `Docs`, or `Docs — Default` without Firefox's profile manager.
+        assert!(label(&live).starts_with("Docs"), "its tabs not known yet");
+        let shown = |tabs| Shown {
+            tabs,
+            title: "Docs".into(),
+        };
+        live.browsers.insert("0x1".into(), shown(1));
+        assert!(label(&live).starts_with("Docs"));
+        live.browsers.insert("0x1".into(), shown(3));
+        assert_eq!(label(&live), "Firefox");
+    }
 
     #[test]
     fn names_apps_from_window_classes() {

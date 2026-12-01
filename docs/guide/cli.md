@@ -83,6 +83,7 @@ By default, `space status` acts on the window it is run from (or the space, when
 ## The rest
 
 ```sh
+space browser [<url>]        # a browser window in the space's browser and profile (see browser.md)
 space ls [--json]            # list spaces with window counts; --json, for scripts, with all there is
 space events                 # a line of JSON each time something changes, for scripts
 space restore                # open the spaces from before the last restart again
