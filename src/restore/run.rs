@@ -23,7 +23,7 @@ use crate::state;
 use crate::terminal;
 
 use super::lanes::{GaveUp, Lanes, Matched, OpenedWindow, Start, Why};
-use super::plan::{Launch, PlanEnv, launch_command, plan, window_label};
+use super::plan::{PlanEnv, Planned, launch_command, plan, window_label};
 use super::restoring::Restoring;
 use super::strays::bring_out_late;
 use super::{HIDDEN, Running};
@@ -73,21 +73,21 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
     let now = state::now();
     let mut spaces: Vec<Restoring> = Vec::new();
     for saved in &session.spaces {
-        let mut launches: Vec<Option<Launch>> = Vec::with_capacity(saved.windows.len());
+        let mut planned: Vec<Option<Planned>> = Vec::with_capacity(saved.windows.len());
         for window in &saved.windows {
             match plan(window, &plan_env) {
-                Ok(launch) => launches.push(Some(launch)),
+                Ok(p) => planned.push(Some(p)),
                 Err(skip) => {
                     eprintln!("space: skipped {}: {skip}", window_label(window));
-                    launches.push(None);
+                    planned.push(None);
                 }
             }
         }
         let Some(first_tab) = saved
             .windows
             .iter()
-            .zip(&launches)
-            .find_map(|(w, l)| l.as_ref().map(|_| w.tab))
+            .zip(&planned)
+            .find_map(|(w, p)| p.as_ref().map(|_| w.tab))
         else {
             continue;
         };
@@ -101,7 +101,7 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
             saved.clone(),
             id,
             first_tab,
-            launches,
+            planned,
             order,
             now,
         ));
@@ -119,31 +119,13 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
 
     // Open translucent icon placeholders for all planned slots from one `qs -p`
     // process so tabs can reveal immediately while slow apps are still starting.
-    let has_terminals = spaces.iter().any(|s| {
-        s.saved
-            .windows
-            .iter()
-            .zip(&s.slots)
-            .any(|(window, slot)| slot.launch.is_some() && window.terminal().is_some())
-    });
-    let terminal_entry = has_terminals.then(launch::terminal_entry).flatten();
     let placeholder_specs: Vec<placeholder::Spec> = spaces
         .iter()
         .flat_map(|space| {
-            space
-                .saved
-                .windows
-                .iter()
-                .zip(&space.slots)
-                .filter_map(|(window, slot)| {
-                    slot.launch.as_ref()?;
-                    Some(placeholder::spec(
-                        &slot.token,
-                        window,
-                        terminal_entry.as_deref(),
-                        &entries,
-                    ))
-                })
+            space.slots.iter().filter_map(|slot| {
+                let planned = slot.planned.as_ref()?;
+                Some(placeholder::spec(&slot.token, &planned.app, &planned.icon))
+            })
         })
         .collect();
     let mut placeholder_rule = None;
@@ -278,7 +260,7 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
             address,
             workspace,
         };
-        if let Matched::Place((s, n)) = lanes.match_window(&opened_win, &spaces, Instant::now()) {
+        if let Matched::Place((s, n)) = lanes.match_window(&opened_win, Instant::now()) {
             spaces[s].finish_slot(
                 &hypr,
                 n,
@@ -325,13 +307,13 @@ fn starts(spaces: &[Restoring], has_uwsm_app: bool) -> Vec<Start> {
     let mut starts = Vec::new();
     for (s, space) in spaces.iter().enumerate() {
         for (n, slot) in space.slots.iter().enumerate() {
-            let Some(launch) = &slot.launch else {
+            let Some(planned) = &slot.planned else {
                 continue;
             };
             starts.push(Start {
                 place: (s, n),
-                command: launch_command(launch, &space.id, &slot.token, has_uwsm_app),
-                launch: launch.clone(),
+                command: launch_command(&planned.launch, &space.id, &slot.token, has_uwsm_app),
+                launch: planned.launch.clone(),
                 token: slot.token.clone(),
             });
         }
@@ -350,9 +332,11 @@ fn give_up(
 ) {
     for GaveUp { place: (s, n), why } in gave_up {
         if why == Why::TimedOut {
-            let window = &spaces[s].saved.windows[n];
-            let workspace = session_workspace(&spaces[s].id, window.tab);
-            let label = window_label(window);
+            let workspace = session_workspace(&spaces[s].id, spaces[s].saved.windows[n].tab);
+            let label = spaces[s].slots[n]
+                .planned
+                .as_ref()
+                .map_or("window", |p| p.label.as_str());
             eprintln!("space: warning: {label} didn't open a window on {workspace} in time");
         }
         spaces[s].finish_slot(hypr, n, None, opened, with_placeholders);

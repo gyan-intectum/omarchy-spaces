@@ -2,6 +2,7 @@
 //! `session::Window` into a `Launch`, or a `Skip` reason, using `PlanEnv`, and
 //! `launch_command` is the one place a `Launch` becomes shell text.
 
+use std::cell::OnceCell;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -92,6 +93,20 @@ impl fmt::Display for Skip {
 
 pub(crate) type OpensItself<'a> = Box<dyn Fn(&Browser) -> bool + 'a>;
 
+/// A planned window launch together with the display metadata the rest of
+/// restore needs (warnings and placeholders), so nothing downstream inspects
+/// `session::WindowKind`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Planned {
+    pub launch: Launch,
+    /// Human-readable name for logs and warnings (never the command).
+    pub label: String,
+    /// Desktop entry ID (or window class) whose icon its placeholder shows.
+    pub app: String,
+    /// Icon name or path resolved from desktop entries, if known.
+    pub icon: String,
+}
+
 /// External facts planning inspects, passed in so `plan` is testable without
 /// fake files.
 pub(crate) struct PlanEnv<'a> {
@@ -102,6 +117,8 @@ pub(crate) struct PlanEnv<'a> {
     pub as_root: bool,
     pub has_uwsm_app: bool,
     pub opens_itself: Option<OpensItself<'a>>,
+    terminal_entry: OnceCell<Option<String>>,
+    terminal_entry_fn: Box<dyn Fn() -> Option<String> + 'a>,
 }
 
 impl<'a> PlanEnv<'a> {
@@ -114,7 +131,15 @@ impl<'a> PlanEnv<'a> {
             as_root: unsafe { libc::geteuid() == 0 },
             has_uwsm_app: launch::on_path("uwsm-app"),
             opens_itself: None,
+            terminal_entry: OnceCell::new(),
+            terminal_entry_fn: Box::new(launch::terminal_entry),
         }
+    }
+
+    fn terminal_entry(&self) -> Option<&str> {
+        self.terminal_entry
+            .get_or_init(|| (self.terminal_entry_fn)())
+            .as_deref()
     }
 
     fn browser_adapter(&self, name: &str) -> Option<&'static dyn BrowserAdapter> {
@@ -132,13 +157,41 @@ impl<'a> PlanEnv<'a> {
     }
 }
 
-/// Plans how to reopen a saved window, or why it is skipped.
-pub(crate) fn plan(window: &session::Window, env: &PlanEnv<'_>) -> Result<Launch, Skip> {
-    match &window.kind {
-        session::WindowKind::Terminal(terminal) => Ok(plan_terminal(terminal, env)),
-        session::WindowKind::Browser(browser) => plan_browser(browser, env),
-        session::WindowKind::App(app) => plan_app(app, env),
-    }
+/// Plans how to reopen a saved window (with its display/icon metadata), or why
+/// it is skipped.
+pub(crate) fn plan(window: &session::Window, env: &PlanEnv<'_>) -> Result<Planned, Skip> {
+    let (launch, app) = match &window.kind {
+        session::WindowKind::Terminal(terminal) => (
+            plan_terminal(terminal, env),
+            env.terminal_entry().unwrap_or_default().to_string(),
+        ),
+        session::WindowKind::Browser(browser) => {
+            let launch = plan_browser(browser, env)?;
+            let app = if browser.app && !browser.class.is_empty() {
+                browser.class.clone()
+            } else {
+                browser.name.clone()
+            };
+            (launch, app)
+        }
+        session::WindowKind::App(app) => {
+            let launch = plan_app(app, env)?;
+            let id = app
+                .entry
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .unwrap_or(&app.class)
+                .to_string();
+            (launch, id)
+        }
+    };
+    let icon = env.entries.icon(&app).unwrap_or_default().to_string();
+    Ok(Planned {
+        launch,
+        label: window_label(window).to_string(),
+        app,
+        icon,
+    })
 }
 
 fn plan_terminal(terminal: &session::Terminal, env: &PlanEnv<'_>) -> Launch {
@@ -333,6 +386,8 @@ mod tests {
             as_root: false,
             has_uwsm_app: true,
             opens_itself: Some(Box::new(|_| false)),
+            terminal_entry: OnceCell::new(),
+            terminal_entry_fn: Box::new(|| Some("kitty".into())),
         }
     }
 
@@ -355,7 +410,7 @@ mod tests {
         };
         let env = test_plan_env(&entries, &dirs);
         assert_eq!(
-            plan(&app_win, &env),
+            plan(&app_win, &env).map(|p| p.launch),
             Ok(Launch::DesktopEntry {
                 id: "files".into(),
                 class: ClassPattern::exact("Files"),
@@ -390,7 +445,7 @@ mod tests {
             ..app_win.clone()
         };
         assert_eq!(
-            plan(&reported_win, &env),
+            plan(&reported_win, &env).map(|p| p.launch),
             Ok(Launch::App {
                 argv: vec!["/usr/local/bin/zathura-resume".into(), "/work/a.pdf".into()],
                 cwd: Some(PathBuf::from("/work")),
@@ -436,7 +491,7 @@ mod tests {
             ..app_win
         };
         assert_eq!(
-            plan(&browser_win, &env),
+            plan(&browser_win, &env).map(|p| p.launch),
             Ok(Launch::App {
                 argv: vec![
                     "/usr/bin/chromium".into(),
@@ -455,6 +510,112 @@ mod tests {
             plan(&browser_win, &env_self),
             Err(Skip::OpensItself("chromium".into()))
         );
+    }
+
+    #[test]
+    fn plans_display_and_icon_metadata_for_each_window_kind() {
+        let entries = desktop::Entries::from_entries([
+            desktop::Entry {
+                id: "kitty".into(),
+                icon: Some("kitty".into()),
+                ..Default::default()
+            },
+            desktop::Entry {
+                id: "chromium".into(),
+                exec: Some("/usr/bin/chromium %U".into()),
+                icon: Some("chromium".into()),
+                ..Default::default()
+            },
+            desktop::Entry {
+                id: "files".into(),
+                startup_wm_class: Some("Files".into()),
+                exec: Some("/usr/bin/files %U".into()),
+                icon: Some("system-file-manager".into()),
+                ..Default::default()
+            },
+        ]);
+        let dirs = ["/home/u"];
+        let env = test_plan_env(&entries, &dirs);
+        let win = |kind| session::Window {
+            tab: 1,
+            kind,
+            address: String::new(),
+            floating: None,
+            fullscreen: 0,
+        };
+
+        let term = plan(
+            &win(session::WindowKind::Terminal(Default::default())),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            (term.label.as_str(), term.app.as_str(), term.icon.as_str()),
+            ("terminal", "kitty", "kitty")
+        );
+
+        let browser = plan(
+            &win(session::WindowKind::Browser(Browser {
+                name: "chromium".into(),
+                class: "chromium".into(),
+                profile: None,
+                app: false,
+                urls: vec!["https://a/".into()],
+                tab: 0,
+            })),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                browser.label.as_str(),
+                browser.app.as_str(),
+                browser.icon.as_str()
+            ),
+            ("chromium", "chromium", "chromium")
+        );
+
+        let webapp = plan(
+            &win(session::WindowKind::Browser(Browser {
+                name: "chromium".into(),
+                class: "chrome-example.com__-Default".into(),
+                profile: None,
+                app: true,
+                urls: vec!["https://example.com/".into()],
+                tab: 0,
+            })),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(webapp.label, "chrome-example.com__-Default");
+        assert_eq!(webapp.app, "chrome-example.com__-Default");
+
+        let app = plan(
+            &win(session::WindowKind::App(session::App {
+                class: "Files".into(),
+                entry: Some("files".into()),
+                restore: None,
+            })),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            (app.label.as_str(), app.app.as_str(), app.icon.as_str()),
+            ("files", "files", "system-file-manager")
+        );
+
+        let reported = plan(
+            &win(session::WindowKind::App(session::App {
+                class: "org.pwmt.zathura".into(),
+                entry: None,
+                restore: Some(Restore::new(vec!["/bin/zathura".into()])),
+            })),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(reported.label, "org.pwmt.zathura");
+        assert_eq!(reported.app, "org.pwmt.zathura");
+        assert_eq!(reported.icon, "");
     }
 
     #[test]
@@ -479,8 +640,8 @@ mod tests {
             floating: None,
             fullscreen: 0,
         };
-        let launch = plan(&remote, &env).unwrap();
-        let cmd = launch_command(&launch, "s1", "tok-1", true);
+        let planned = plan(&remote, &env).unwrap();
+        let cmd = launch_command(&planned.launch, "s1", "tok-1", true);
         assert!(cmd.contains("cd -- '/home/u'"), "{cmd}");
         assert!(cmd.contains("SPACES_RESTORE='tok-1'"), "{cmd}");
         assert!(cmd.contains("SPACES_RUN="), "{cmd}");
@@ -500,8 +661,8 @@ mod tests {
             }),
             ..remote.clone()
         };
-        let launch = plan(&in_shell, &env).unwrap();
-        let cmd = launch_command(&launch, "s1", "tok-in", true);
+        let planned = plan(&in_shell, &env).unwrap();
+        let cmd = launch_command(&planned.launch, "s1", "tok-in", true);
         assert!(cmd.contains("cd -- '/work'"), "{cmd}");
         assert!(cmd.contains(" shell --in-shell --resume"), "{cmd}");
 
@@ -518,16 +679,16 @@ mod tests {
             }),
             ..remote.clone()
         };
-        let launch = plan(&gone_cwd, &env).unwrap();
-        let cmd = launch_command(&launch, "s1", "tok-gone", true);
+        let planned = plan(&gone_cwd, &env).unwrap();
+        let cmd = launch_command(&planned.launch, "s1", "tok-gone", true);
         assert!(!cmd.contains("SPACES_RUN="), "{cmd}");
         assert!(!cmd.contains("--in-shell"), "{cmd}");
 
         // Root terminal skips restore.
         let mut env_root = test_plan_env(&entries, &dirs);
         env_root.as_root = true;
-        let launch = plan(&remote, &env_root).unwrap();
-        let cmd = launch_command(&launch, "s1", "tok-root", true);
+        let planned = plan(&remote, &env_root).unwrap();
+        let cmd = launch_command(&planned.launch, "s1", "tok-root", true);
         assert!(!cmd.contains("SPACES_RUN="), "{cmd}");
 
         // App launch quotes argv and cds into cwd.

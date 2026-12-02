@@ -3432,6 +3432,44 @@ fn watch_brings_out_strays_and_disables_leftover_restore_rules() {
     assert!(env.hypr.lock().unwrap().classes_on.is_empty());
 }
 
+#[test]
+fn ls_json_hides_restore_placeholders() {
+    let env = Env::new();
+    let real = env.add_window("s1:1");
+    let ph = env.add_window("s1:1");
+    let ph_addr = u32::from_str_radix(ph.trim_start_matches("0x"), 16).unwrap();
+    {
+        let mut hypr = env.hypr.lock().unwrap();
+        hypr.classes.insert(ph_addr, "org.quickshell".into());
+        hypr.titles
+            .insert(ph_addr, "omarchy-spaces placeholder 1-s1-1".into());
+    }
+    env.set_active("s1:1");
+
+    let rows = env.ls_json();
+    let s1 = rows.iter().find(|row| row["id"] == "s1").unwrap();
+    let ls_addrs: Vec<&str> = s1["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["address"].as_str())
+        .collect();
+    assert_eq!(
+        ls_addrs,
+        [real.as_str()],
+        "placeholder hidden from ls --json"
+    );
+
+    let listed: Value = serde_json::from_str(&env.ok(&["window", "ls", "--json"])).unwrap();
+    let addrs: Vec<&str> = listed["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["address"].as_str())
+        .collect();
+    assert_eq!(addrs, [real.as_str()]);
+}
+
 /// A running `space watch`, its lines read on a thread.
 struct Watch {
     child: std::process::Child,

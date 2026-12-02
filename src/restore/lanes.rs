@@ -20,7 +20,6 @@ use crate::hypr::{self, Hypr};
 use crate::shell;
 
 use super::plan::{Identity, Launch};
-use super::restoring::Restoring;
 use super::{HIDDEN, RESTORE_RULE_PREFIX};
 
 /// How long any launched window has to open before the engine gives up on it.
@@ -78,10 +77,21 @@ pub(super) enum Matched {
     Unmatched,
 }
 
+/// One planned place known to the matching function: its coordinates, token,
+/// launch (for checking whether a queued place is identical), and whether a
+/// window has already claimed it.
+pub(super) struct Known {
+    place: PlaceId,
+    token: String,
+    launch: Launch,
+    claimed: bool,
+}
+
 /// Every lane of a restore. Its class rules are on from `new` until it's
 /// dropped, including on early error returns.
 pub(super) struct Lanes<'a> {
     hypr: &'a Hypr,
+    known: Vec<Known>,
     tokens: TokenLane,
     classes: Vec<ClassLane>,
 }
@@ -90,12 +100,14 @@ impl<'a> Lanes<'a> {
     /// Sorts `starts` into lanes by their launch's identity, and turns each
     /// class lane's rule on before anything starts.
     pub(super) fn new(hypr: &'a Hypr, starts: Vec<Start>) -> Self {
+        let known = known_of(&starts);
         let (tokens, mut classes) = sort(starts);
         for lane in &mut classes {
             lane.set_rule(hypr, true);
         }
         Self {
             hypr,
+            known,
             tokens,
             classes,
         }
@@ -138,18 +150,25 @@ impl<'a> Lanes<'a> {
 
     /// Which place a window that opened is for (`match_window`). A place it
     /// matches is no longer waited for.
-    pub(super) fn match_window(
-        &mut self,
-        window: &OpenedWindow,
-        spaces: &[Restoring],
-        now: Instant,
-    ) -> Matched {
-        let matched = match_window(window, spaces, &mut self.classes, now);
+    pub(super) fn match_window(&mut self, window: &OpenedWindow, now: Instant) -> Matched {
+        let matched = match_window(window, &mut self.known, &mut self.classes, now);
         if let Matched::Place(place) = matched {
             self.tokens.take(place);
         }
         matched
     }
+}
+
+fn known_of(starts: &[Start]) -> Vec<Known> {
+    starts
+        .iter()
+        .map(|s| Known {
+            place: s.place,
+            token: s.token.clone(),
+            launch: s.launch.clone(),
+            claimed: false,
+        })
+        .collect()
 }
 
 impl Drop for Lanes<'_> {
@@ -202,29 +221,29 @@ fn sort(starts: Vec<Start>) -> (TokenLane, Vec<ClassLane>) {
 /// 3. Otherwise `Matched::Unmatched` (handled by the safety net).
 pub(super) fn match_window(
     window: &OpenedWindow,
-    spaces: &[Restoring],
+    known: &mut [Known],
     lanes: &mut [ClassLane],
     now: Instant,
 ) -> Matched {
     // The place its token names, filled or not: the start that opened it.
-    let from = window.token.as_deref().and_then(|token| {
-        spaces
-            .iter()
-            .enumerate()
-            .find_map(|(s, space)| Some((s, space.slot_by_token(token)?)))
-    });
-    if let Some((s, n)) = from
-        && spaces[s].slots[n].address.is_none()
+    let from_idx = window
+        .token
+        .as_deref()
+        .and_then(|token| known.iter().position(|k| k.token == token));
+    if let Some(idx) = from_idx
+        && !known[idx].claimed
     {
+        let place = known[idx].place;
+        known[idx].claimed = true;
         for lane in lanes.iter_mut() {
             if let Some(in_flight) = &mut lane.in_flight
-                && in_flight.place == (s, n)
+                && in_flight.place == place
             {
                 in_flight.filled = true;
                 in_flight.last_window_at = Some(now);
             }
         }
-        return Matched::Place((s, n));
+        return Matched::Place(place);
     }
 
     let Some(lane) = lanes
@@ -234,7 +253,7 @@ pub(super) fn match_window(
         return Matched::Unmatched;
     };
     let in_flight = lane.in_flight.as_ref().map(|f| f.place);
-    let Some(from) = from.or(in_flight) else {
+    let Some(from) = from_idx.map(|i| known[i].place).or(in_flight) else {
         return Matched::Unmatched;
     };
     let launch = match &mut lane.in_flight {
@@ -242,12 +261,15 @@ pub(super) fn match_window(
             if !in_flight.filled {
                 in_flight.filled = true;
                 in_flight.last_window_at = Some(now);
+                if let Some(entry) = known.iter_mut().find(|k| k.place == from) {
+                    entry.claimed = true;
+                }
                 return Matched::Place(from);
             }
             in_flight.launch.clone()
         }
-        _ => match &spaces[from.0].slots[from.1].launch {
-            Some(launch) => launch.clone(),
+        _ => match from_idx {
+            Some(i) => known[i].launch.clone(),
             None => return Matched::Unmatched,
         },
     };
@@ -258,6 +280,9 @@ pub(super) fn match_window(
         && in_flight.place == from
     {
         in_flight.last_window_at = Some(now);
+    }
+    if let Some(entry) = known.iter_mut().find(|k| k.place == place) {
+        entry.claimed = true;
     }
     Matched::Place(place)
 }
@@ -486,7 +511,6 @@ impl Drop for RestoreWaitingGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session;
 
     fn browser(url: &str) -> Launch {
         Launch::App {
@@ -496,44 +520,18 @@ mod tests {
         }
     }
 
-    /// One space with a window for each of `launches`.
-    fn space(launches: Vec<Launch>) -> Restoring {
-        let window = session::Window {
-            tab: 1,
-            kind: session::WindowKind::App(session::App::default()),
-            address: String::new(),
-            floating: None,
-            fullscreen: 0,
-        };
-        Restoring::new(
-            session::Space {
-                windows: vec![window; launches.len()],
-                ..Default::default()
-            },
-            "s1".into(),
-            1,
-            launches.into_iter().map(Some).collect(),
-            1,
-            1,
-        )
-    }
-
-    /// Each planned window of `spaces`, to start.
-    fn starts(spaces: &[Restoring]) -> Vec<Start> {
-        let mut starts = Vec::new();
-        for (s, space) in spaces.iter().enumerate() {
-            for (n, slot) in space.slots.iter().enumerate() {
-                if let Some(launch) = &slot.launch {
-                    starts.push(Start {
-                        place: (s, n),
-                        launch: launch.clone(),
-                        token: slot.token.clone(),
-                        command: String::new(),
-                    });
-                }
-            }
-        }
-        starts
+    /// Starts for one space with a window for each of `launches`.
+    fn starts_for(launches: Vec<Launch>) -> Vec<Start> {
+        launches
+            .into_iter()
+            .enumerate()
+            .map(|(n, launch)| Start {
+                place: (0, n),
+                launch,
+                token: format!("tok-{n}"),
+                command: String::new(),
+            })
+            .collect()
     }
 
     /// Puts a lane's next queued place in flight, as if just started.
@@ -563,13 +561,13 @@ mod tests {
             dir: "/".into(),
             run: super::super::plan::TerminalRun::Plain,
         };
-        let spaces = vec![space(vec![
+        let starts = starts_for(vec![
             terminal.clone(),
             browser("https://a/"),
             terminal,
             browser("https://b/"),
-        ])];
-        let (tokens, classes) = sort(starts(&spaces));
+        ]);
+        let (tokens, classes) = sort(starts);
         let told_by_token: Vec<PlaceId> = tokens.queued.iter().map(|s| s.place).collect();
         assert_eq!(told_by_token, [(0, 0), (0, 2)]);
         assert_eq!(classes.len(), 1, "one lane for chromium's class");
@@ -582,13 +580,14 @@ mod tests {
             id: "files".into(),
             class: ClassPattern::exact("Files"),
         };
-        let mut spaces = vec![space(vec![
+        let starts = starts_for(vec![
             files_launch.clone(),
             files_launch,
             browser("https://a/"),
             browser("https://b/"),
-        ])];
-        let (_, mut lanes) = sort(starts(&spaces));
+        ]);
+        let mut known = known_of(&starts);
+        let (_, mut lanes) = sort(starts);
         assert_eq!(lanes.len(), 2);
 
         let now = Instant::now();
@@ -596,43 +595,39 @@ mod tests {
         assert_eq!(start_next(&mut lanes[1], now), (0, 2));
 
         // First Files window arrives with token -> claims (0, 0).
-        let tok0 = spaces[0].slots[0].token.clone();
-        let w1 = opened("0x1", &lanes[0], Some(&tok0));
+        let w1 = opened("0x1", &lanes[0], Some("tok-0"));
         assert_eq!(
-            match_window(&w1, &spaces, &mut lanes, now),
+            match_window(&w1, &mut known, &mut lanes, now),
             Matched::Place((0, 0))
         );
-        spaces[0].slots[0].address = Some("0x1".into());
 
         // Second Files window from the same start carries the SAME token (now
         // already claimed) -> falls back to lane and claims identical queued (0, 1)!
-        let w2 = opened("0x2", &lanes[0], Some(&tok0));
+        let w2 = opened("0x2", &lanes[0], Some("tok-0"));
         assert_eq!(
-            match_window(&w2, &spaces, &mut lanes, now),
+            match_window(&w2, &mut known, &mut lanes, now),
             Matched::Place((0, 1))
         );
-        spaces[0].slots[1].address = Some("0x2".into());
         assert!(lanes[0].queued.is_empty());
 
         // Third extra Files window has no remaining identical place -> Unmatched (safety net).
         let w3 = opened("0x3", &lanes[0], None);
         assert_eq!(
-            match_window(&w3, &spaces, &mut lanes, now),
+            match_window(&w3, &mut known, &mut lanes, now),
             Matched::Unmatched
         );
 
         // Browser A opens without token (running instance) -> fills in-flight (0, 2).
         let b1 = opened("0x4", &lanes[1], None);
         assert_eq!(
-            match_window(&b1, &spaces, &mut lanes, now),
+            match_window(&b1, &mut known, &mut lanes, now),
             Matched::Place((0, 2))
         );
-        spaces[0].slots[2].address = Some("0x4".into());
 
         // Extra browser window must NOT steal Browser B (different URLs -> Launch !=).
         let b_extra = opened("0x5", &lanes[1], None);
         assert_eq!(
-            match_window(&b_extra, &spaces, &mut lanes, now),
+            match_window(&b_extra, &mut known, &mut lanes, now),
             Matched::Unmatched
         );
         assert_eq!(lanes[1].queued.len(), 1);
@@ -640,49 +635,46 @@ mod tests {
 
     #[test]
     fn an_earlier_starts_late_window_never_takes_the_place_in_flight() {
-        let mut spaces = vec![space(vec![
+        let starts = starts_for(vec![
             browser("https://a/"),
             browser("https://b/"),
             browser("https://a/"),
-        ])];
-        let (_, mut lanes) = sort(starts(&spaces));
+        ]);
+        let mut known = known_of(&starts);
+        let (_, mut lanes) = sort(starts);
         let now = Instant::now();
 
         // A's window opens and claims its place; nothing queued is
         // identical to it but (0, 2), so the lane moves on once settled.
         assert_eq!(start_next(&mut lanes[0], now), (0, 0));
-        let tok_a = spaces[0].slots[0].token.clone();
-        let a = opened("0x1", &lanes[0], Some(&tok_a));
+        let a = opened("0x1", &lanes[0], Some("tok-0"));
         assert_eq!(
-            match_window(&a, &spaces, &mut lanes, now),
+            match_window(&a, &mut known, &mut lanes, now),
             Matched::Place((0, 0))
         );
-        spaces[0].slots[0].address = Some("0x1".into());
         lanes[0].in_flight = None;
         assert_eq!(start_next(&mut lanes[0], now), (0, 1));
 
         // A opens a second window late, while B is in flight: it takes the
         // place identical to A's, not B's.
-        let a_late = opened("0x2", &lanes[0], Some(&tok_a));
+        let a_late = opened("0x2", &lanes[0], Some("tok-0"));
         assert_eq!(
-            match_window(&a_late, &spaces, &mut lanes, now),
+            match_window(&a_late, &mut known, &mut lanes, now),
             Matched::Place((0, 2))
         );
-        spaces[0].slots[2].address = Some("0x2".into());
 
         // And a third has nowhere to go, rather than taking B's.
-        let a_later = opened("0x3", &lanes[0], Some(&tok_a));
+        let a_later = opened("0x3", &lanes[0], Some("tok-0"));
         assert_eq!(
-            match_window(&a_later, &spaces, &mut lanes, now),
+            match_window(&a_later, &mut known, &mut lanes, now),
             Matched::Unmatched
         );
         assert!(!lanes[0].in_flight.as_ref().unwrap().filled);
 
         // B's own window still finds its place.
-        let tok_b = spaces[0].slots[1].token.clone();
-        let b = opened("0x4", &lanes[0], Some(&tok_b));
+        let b = opened("0x4", &lanes[0], Some("tok-1"));
         assert_eq!(
-            match_window(&b, &spaces, &mut lanes, now),
+            match_window(&b, &mut known, &mut lanes, now),
             Matched::Place((0, 1))
         );
     }

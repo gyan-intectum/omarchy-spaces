@@ -16,6 +16,7 @@ use crate::layout::Rect;
 use crate::monitors::Blocks;
 use crate::name::{self, HOME, Location};
 use crate::paths;
+use crate::placeholder;
 use crate::spaces::{self, Store};
 use crate::state::{self, Last};
 use crate::status::{self, Status};
@@ -414,6 +415,9 @@ pub(crate) fn snapshot(hypr: &Hypr) -> Result<Snapshot> {
     }
     let mut whose = terminal::places(&clients);
     for client in clients {
+        if placeholder::is_placeholder(&client.class, &client.title) {
+            continue;
+        }
         if let Ok(pid) = u32::try_from(client.pid) {
             snapshot.browser_windows.push(browser::Window {
                 address: client.address.clone(),

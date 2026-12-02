@@ -8,11 +8,9 @@ use std::time::Duration;
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::desktop;
 use crate::hypr::{self, Hypr};
 use crate::launch;
 use crate::paths;
-use crate::session;
 use crate::terminal;
 
 /// Embedded Quickshell script that opens one window per planned slot.
@@ -56,40 +54,12 @@ pub fn is_placeholder(class: &str, window_title: &str) -> bool {
     class == CLASS && window_title.starts_with(TITLE_PREFIX)
 }
 
-/// The desktop entry ID (or class) whose icon a saved window's placeholder
-/// should display.
-pub fn app_for(window: &session::Window, terminal_entry: Option<&str>) -> String {
-    match &window.kind {
-        session::WindowKind::Terminal(_) => terminal_entry.unwrap_or_default().to_string(),
-        session::WindowKind::Browser(browser) => {
-            if browser.app && !browser.class.is_empty() {
-                browser.class.clone()
-            } else {
-                browser.name.clone()
-            }
-        }
-        session::WindowKind::App(app) => app
-            .entry
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            .unwrap_or(&app.class)
-            .to_string(),
-    }
-}
-
 /// Builds the placeholder specification for one planned window slot.
-pub fn spec(
-    token: &str,
-    window: &session::Window,
-    terminal_entry: Option<&str>,
-    entries: &desktop::Entries,
-) -> Spec {
-    let app = app_for(window, terminal_entry);
-    let icon = entries.icon(&app).unwrap_or_default().to_string();
+pub fn spec(token: &str, app: &str, icon: &str) -> Spec {
     Spec {
         title: title(token),
-        app,
-        icon,
+        app: app.to_string(),
+        icon: icon.to_string(),
     }
 }
 
@@ -157,17 +127,6 @@ pub fn open(hypr: &Hypr, workspace: &str, specs: &[Spec]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser::Browser;
-
-    fn win(kind: session::WindowKind) -> session::Window {
-        session::Window {
-            tab: 1,
-            kind,
-            address: String::new(),
-            floating: None,
-            fullscreen: 0,
-        }
-    }
 
     #[test]
     fn identifies_placeholder_windows_and_tokens() {
@@ -180,81 +139,14 @@ mod tests {
     }
 
     #[test]
-    fn picks_app_and_icon_for_each_window_kind() {
-        let entries = desktop::Entries::from_entries([
-            desktop::Entry {
-                id: "kitty".into(),
-                icon: Some("kitty".into()),
-                ..Default::default()
-            },
-            desktop::Entry {
-                id: "chromium".into(),
-                icon: Some("chromium".into()),
-                ..Default::default()
-            },
-            desktop::Entry {
-                id: "files".into(),
-                icon: Some("system-file-manager".into()),
-                ..Default::default()
-            },
-        ]);
-
-        let term = win(session::WindowKind::Terminal(session::Terminal::default()));
+    fn builds_placeholder_spec() {
         assert_eq!(
-            spec("1-s1-0", &term, Some("kitty"), &entries),
-            Spec {
-                title: "omarchy-spaces placeholder 1-s1-0".into(),
-                app: "kitty".into(),
-                icon: "kitty".into(),
-            }
-        );
-
-        let browser = win(session::WindowKind::Browser(Browser {
-            name: "chromium".into(),
-            class: "chromium".into(),
-            profile: None,
-            app: false,
-            urls: vec!["https://a/".into()],
-            tab: 0,
-        }));
-        assert_eq!(spec("1-s1-1", &browser, None, &entries).icon, "chromium");
-
-        let webapp = win(session::WindowKind::Browser(Browser {
-            name: "chromium".into(),
-            class: "chrome-example.com__-Default".into(),
-            profile: None,
-            app: true,
-            urls: vec!["https://example.com/".into()],
-            tab: 0,
-        }));
-        assert_eq!(
-            spec("1-s1-2", &webapp, None, &entries).app,
-            "chrome-example.com__-Default"
-        );
-
-        let app = win(session::WindowKind::App(session::App {
-            class: "Files".into(),
-            entry: Some("files".into()),
-            restore: None,
-        }));
-        assert_eq!(
-            spec("1-s1-3", &app, None, &entries),
+            spec("1-s1-3", "files", "system-file-manager"),
             Spec {
                 title: "omarchy-spaces placeholder 1-s1-3".into(),
                 app: "files".into(),
                 icon: "system-file-manager".into(),
             }
-        );
-
-        // Reported app without a desktop entry falls back to its window class.
-        let reported = win(session::WindowKind::App(session::App {
-            class: "org.pwmt.zathura".into(),
-            entry: None,
-            restore: None,
-        }));
-        assert_eq!(
-            spec("1-s1-4", &reported, None, &entries).app,
-            "org.pwmt.zathura"
         );
     }
 }

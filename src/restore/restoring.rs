@@ -16,10 +16,10 @@ use crate::session;
 use crate::spaces::Store;
 
 use super::HIDDEN;
-use super::plan::Launch;
+use super::plan::Planned;
 
 pub(super) struct Slot {
-    pub(super) launch: Option<Launch>,
+    pub(super) planned: Option<Planned>,
     pub(super) token: String,
     pub(super) address: Option<String>,
     pub(super) placeholder: Option<String>,
@@ -54,17 +54,17 @@ impl Restoring {
         saved: session::Space,
         id: String,
         reserved_tab: u8,
-        launches: Vec<Option<Launch>>,
+        planned: Vec<Option<Planned>>,
         order: u64,
         since: u64,
     ) -> Self {
         let pid = std::process::id();
-        let slots = launches
+        let slots = planned
             .into_iter()
             .enumerate()
-            .map(|(n, launch)| Slot {
-                pending: launch.is_some(),
-                launch,
+            .map(|(n, planned)| Slot {
+                pending: planned.is_some(),
+                planned,
                 token: format!("{pid}-{id}-{n}"),
                 address: None,
                 placeholder: None,
@@ -108,7 +108,7 @@ impl Restoring {
             .windows
             .iter()
             .zip(&self.slots)
-            .find_map(|(w, s)| s.launch.as_ref().map(|_| w.tab))
+            .find_map(|(w, s)| s.planned.as_ref().map(|_| w.tab))
             .or_else(|| self.saved.windows.first().map(|w| w.tab))?;
         Some(session_selector(
             &[],
