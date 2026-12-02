@@ -400,7 +400,7 @@ pub(super) fn arrange(
         focused: was.focused.as_ref().and_then(window),
         moves,
         monitor: target_monitor.map(|m| (target.clone(), m.to_string())),
-        animate,
+        animate: animate.clone(),
         ..Default::default()
     };
     let monitor_name = target_monitor.or(on.as_deref());
@@ -421,6 +421,10 @@ pub(super) fn arrange(
             _ => drop(tab.fullscreen.insert(address, "fullscreen")),
         }
     }
+    tab.refresh = animate
+        .into_iter()
+        .filter(|a| !tab.floating.contains_key(a) && !tab.fullscreen.contains_key(a))
+        .collect();
     if tab.is_plain() {
         return Ok(());
     }

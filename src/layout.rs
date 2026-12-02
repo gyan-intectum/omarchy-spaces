@@ -193,6 +193,10 @@ pub struct Tab {
     /// Windows placed without their animation, to animate again once the tab
     /// has been drawn as it is.
     pub animate: Vec<String>,
+    /// Windows that opened moments ago, to resize and size back once the tab
+    /// has settled. One arranged before it has answered its first sizes can
+    /// be left showing only part of itself until its size changes again.
+    pub refresh: Vec<String>,
 }
 
 impl Tab {
@@ -297,8 +301,18 @@ impl Tab {
              if not ok then error(err) end\n\
              if not back then error(why) end\n",
         );
-        if !self.animate.is_empty() {
+        if !self.animate.is_empty() || !self.refresh.is_empty() {
             lua.push_str("hl.timer(function()\n");
+            // Pseudotiling and back gives a tiled window a passing size, and
+            // its tile again, leaving the layout as it was.
+            for address in &self.refresh {
+                let pseudo = format!(
+                    "go(hl.dsp.window.pseudo({{ window = {} }}))\n",
+                    window(address)
+                );
+                lua.push_str(&pseudo);
+                lua.push_str(&pseudo);
+            }
             for address in &self.animate {
                 lua.push_str(&format!("go({})\n", hypr::animate_again(address)));
             }
@@ -500,6 +514,25 @@ mod tests {
         let timer = script.find("hl.timer(function()").expect(&script);
         let again = script.find(r#"prop = "no_anim", value = "false", window = "address:0xa""#);
         assert!(again.expect(&script) > timer, "{script}");
+    }
+
+    #[test]
+    fn refreshes_new_windows_once_settled() {
+        let tab = Tab {
+            moves: vec![("0xa".into(), "name:s1:1".into())],
+            animate: vec!["0xa".into()],
+            refresh: vec!["0xa".into()],
+            ..Default::default()
+        };
+        let script = tab.script();
+        let timer = script.find("hl.timer(function()").expect(&script);
+        let pseudo = r#"go(hl.dsp.window.pseudo({ window = "address:0xa" }))"#;
+        let first = script.find(pseudo).expect(&script);
+        let again = script
+            .find(r#"prop = "no_anim", value = "false""#)
+            .expect(&script);
+        assert!(timer < first && first < again, "{script}");
+        assert_eq!(script.matches(pseudo).count(), 2, "on and off again");
     }
 
     #[test]
