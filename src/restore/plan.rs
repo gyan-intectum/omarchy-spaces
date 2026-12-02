@@ -31,7 +31,7 @@ pub(crate) enum TerminalRun {
 /// text in one place (`launch_command`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Launch {
-    /// A terminal running `space shell` in `dir`. Carries its token.
+    /// A terminal running `space shell` in `dir`.
     Terminal { dir: PathBuf, run: TerminalRun },
     /// `uwsm-app -- <argv...>`, in `cwd`.
     App {
@@ -43,13 +43,27 @@ pub(crate) enum Launch {
     DesktopEntry { id: String, class: ClassPattern },
 }
 
+/// How the window a launch opens is told apart from others. The matching
+/// engine (`lanes`) goes by this alone, never by the kind of launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Identity<'a> {
+    /// The window's own process keeps the token it was started with, so it's
+    /// told by that alone, and all such launches start at once.
+    Token,
+    /// The window may come from an instance of the app that's already
+    /// running, without the token, so it's told by its class: launches of a
+    /// class start one at a time.
+    Class(&'a ClassPattern),
+}
+
 impl Launch {
-    /// The class pattern for apps that run in a class lane, or `None` for
-    /// terminals (which start all at once).
-    pub(super) fn class(&self) -> Option<&ClassPattern> {
+    pub(super) fn identity(&self) -> Identity<'_> {
         match self {
-            Launch::Terminal { .. } => None,
-            Launch::App { class, .. } | Launch::DesktopEntry { class, .. } => Some(class),
+            // `space shell` is ours: one process for each window.
+            Launch::Terminal { .. } => Identity::Token,
+            Launch::App { class, .. } | Launch::DesktopEntry { class, .. } => {
+                Identity::Class(class)
+            }
         }
     }
 }

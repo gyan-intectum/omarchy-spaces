@@ -291,7 +291,10 @@ mod tests {
         let entries = Entries::from_dirs(&[dir.path().to_path_buf()]);
         assert_eq!(entries.program("web").as_deref(), Some("/opt/web"));
         assert_eq!(entries.icon("web"), Some("web-browser"));
-        assert_eq!(entries.program("spaced").as_deref(), Some("/opt/my app/bin"));
+        assert_eq!(
+            entries.program("spaced").as_deref(),
+            Some("/opt/my app/bin")
+        );
         assert_eq!(entries.icon("spaced"), None);
         assert_eq!(program_in(dir.path(), "none"), None);
         assert!(entries.is_valid("web"), "action's Hidden=true is ignored");
@@ -349,11 +352,7 @@ mod tests {
             "files",
             "[Desktop Entry]\nExec=/usr/bin/files\nIcon=system-file-manager\nStartupWMClass=Files\n",
         );
-        write_entry(
-            user.path(),
-            "files",
-            "[Desktop Entry]\nHidden=true\n",
-        );
+        write_entry(user.path(), "files", "[Desktop Entry]\nHidden=true\n");
         let entries = Entries::from_dirs(&[user.path().to_path_buf(), system.path().to_path_buf()]);
         assert!(!entries.is_valid("files"));
         assert_eq!(entries.of_class("Files"), None);

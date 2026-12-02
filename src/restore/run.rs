@@ -22,10 +22,8 @@ use crate::shell;
 use crate::state;
 use crate::terminal;
 
-use super::lanes::{
-    LaneRules, Matched, OpenedWindow, TerminalLane, build_class_lanes, match_window,
-};
-use super::plan::{Launch, PlanEnv, plan, window_label};
+use super::lanes::{GaveUp, Lanes, Matched, OpenedWindow, Start, Why};
+use super::plan::{Launch, PlanEnv, launch_command, plan, window_label};
 use super::restoring::Restoring;
 use super::strays::bring_out_late;
 use super::{HIDDEN, Running};
@@ -122,9 +120,11 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
     // Open translucent icon placeholders for all planned slots from one `qs -p`
     // process so tabs can reveal immediately while slow apps are still starting.
     let has_terminals = spaces.iter().any(|s| {
-        s.slots
+        s.saved
+            .windows
             .iter()
-            .any(|slot| matches!(slot.launch, Some(Launch::Terminal { .. })))
+            .zip(&s.slots)
+            .any(|(window, slot)| slot.launch.is_some() && window.terminal().is_some())
     });
     let terminal_entry = has_terminals.then(launch::terminal_entry).flatten();
     let placeholder_specs: Vec<placeholder::Spec> = spaces
@@ -166,33 +166,15 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
     let placeholder_deadline = Instant::now() + placeholder::TIMEOUT;
     let mut drain_deadline: Option<Instant> = None;
 
-    let mut class_lanes = LaneRules {
-        hypr: &hypr,
-        lanes: build_class_lanes(&spaces),
-    };
-    for lane in &mut class_lanes.lanes {
-        lane.enable_rule(&hypr);
-    }
-
-    let mut terminals = TerminalLane::default();
-    terminals.start_all(
+    let mut lanes = Lanes::new(&hypr, starts(&spaces, has_uwsm_app));
+    let gave_up = lanes.start(Instant::now());
+    give_up(
         &hypr,
         &mut spaces,
         &mut opened,
-        has_uwsm_app,
         waiting_placeholders,
+        gave_up,
     );
-    let start_instant = Instant::now();
-    for lane in &mut class_lanes.lanes {
-        lane.start_next(
-            &hypr,
-            &mut spaces,
-            &mut opened,
-            has_uwsm_app,
-            waiting_placeholders,
-            start_instant,
-        );
-    }
 
     loop {
         let now = Instant::now();
@@ -216,26 +198,19 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
                 }
             }
         }
-        terminals.check(&hypr, &mut spaces, &mut opened, waiting_placeholders, now);
-        for lane in &mut class_lanes.lanes {
-            lane.check(
-                &hypr,
-                &mut spaces,
-                &mut opened,
-                has_uwsm_app,
-                waiting_placeholders,
-                now,
-            );
-        }
+        let gave_up = lanes.check(now);
+        give_up(
+            &hypr,
+            &mut spaces,
+            &mut opened,
+            waiting_placeholders,
+            gave_up,
+        );
         if !landed && let Some(active) = spaces.iter().find(|s| s.saved.active) {
             landed = go_back(&hypr, &start, &opened, active.back().as_deref(), false)?;
         }
 
-        let work_due = terminals
-            .due()
-            .into_iter()
-            .chain(class_lanes.lanes.iter().filter_map(|l| l.due(&spaces)))
-            .min();
+        let work_due = lanes.due();
         let placeholder_due = if !waiting_placeholders || placeholders_remaining == 0 {
             None
         } else if work_due.is_some() {
@@ -257,7 +232,7 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
             break;
         };
         let mut left = until.saturating_duration_since(now);
-        if !terminals.started.is_empty() {
+        if lanes.polls() {
             left = left.min(POLL);
         }
         let event = match events.recv_timeout(left) {
@@ -303,10 +278,7 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
             address,
             workspace,
         };
-        if let Matched::Place((s, n)) =
-            match_window(&opened_win, &spaces, &mut class_lanes.lanes, Instant::now())
-        {
-            terminals.take((s, n));
+        if let Matched::Place((s, n)) = lanes.match_window(&opened_win, &spaces, Instant::now()) {
             spaces[s].finish_slot(
                 &hypr,
                 n,
@@ -319,7 +291,7 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
 
     // Drop placeholder and class rules before final stray cleanup.
     drop(placeholder_rule);
-    drop(class_lanes);
+    drop(lanes);
 
     for space in &mut spaces {
         space.prune_closed(&hypr);
@@ -345,6 +317,46 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
     let plural = if count == 1 { "" } else { "s" };
     println!("Restored {count} space{plural}");
     Ok(())
+}
+
+/// Every planned window, to start: the matching engine is handed its shell
+/// command whole, so it never needs to know how one is put together.
+fn starts(spaces: &[Restoring], has_uwsm_app: bool) -> Vec<Start> {
+    let mut starts = Vec::new();
+    for (s, space) in spaces.iter().enumerate() {
+        for (n, slot) in space.slots.iter().enumerate() {
+            let Some(launch) = &slot.launch else {
+                continue;
+            };
+            starts.push(Start {
+                place: (s, n),
+                command: launch_command(launch, &space.id, &slot.token, has_uwsm_app),
+                launch: launch.clone(),
+                token: slot.token.clone(),
+            });
+        }
+    }
+    starts
+}
+
+/// Gives up on the places the matching engine couldn't fill, saying so for
+/// those that had their time.
+fn give_up(
+    hypr: &Hypr,
+    spaces: &mut [Restoring],
+    opened: &mut HashSet<String>,
+    with_placeholders: bool,
+    gave_up: Vec<GaveUp>,
+) {
+    for GaveUp { place: (s, n), why } in gave_up {
+        if why == Why::TimedOut {
+            let window = &spaces[s].saved.windows[n];
+            let workspace = session_workspace(&spaces[s].id, window.tab);
+            let label = window_label(window);
+            eprintln!("space: warning: {label} didn't open a window on {workspace} in time");
+        }
+        spaces[s].finish_slot(hypr, n, None, opened, with_placeholders);
+    }
 }
 
 /// Takes you to the tab you were on, unless you have started on something

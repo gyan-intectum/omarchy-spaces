@@ -1,18 +1,25 @@
-//! Starting windows and telling which saved place each one that opens is
-//! for. Terminals all start at once (`TerminalLane`); other apps start one at
-//! a time per class pattern, each on its own hidden workspace (`ClassLane`).
-//! `match_window` claims a window by its token, else by its lane.
+//! The matching engine: starting saved windows out of sight, and telling which
+//! place each window that opens is for. It goes by each `Launch`'s
+//! `identity()` alone, never by what kind of window it is:
+//!
+//! - Told by their token (`TokenLane`): all start at once, on `HIDDEN`.
+//! - Told by their class (`ClassLane`): one at a time for each class pattern,
+//!   on a hidden workspace of the pattern's own, under a window rule for it.
+//!
+//! The engine only starts windows and matches them. What becomes of a place
+//! once it's filled or given up on is the caller's (`run`): `match_window`
+//! says which place a window is for, and `start` and `check` which places it
+//! gave up on.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::browser::ClassPattern;
-use crate::commands::session_workspace;
 use crate::hypr::{self, Hypr};
 use crate::shell;
 
-use super::plan::{Launch, launch_command, window_label};
+use super::plan::{Identity, Launch};
 use super::restoring::Restoring;
 use super::{HIDDEN, RESTORE_RULE_PREFIX};
 
@@ -25,6 +32,36 @@ const SETTLE: Duration = Duration::from_millis(500);
 
 /// Coordinates of one saved window slot: `(space_index, window_index)`.
 pub(super) type PlaceId = (usize, usize);
+
+/// A saved window to start: its place, how it's launched, the token it's
+/// given, and the shell command that starts it with that token.
+pub(super) struct Start {
+    pub(super) place: PlaceId,
+    pub(super) launch: Launch,
+    pub(super) token: String,
+    pub(super) command: String,
+}
+
+/// A place the engine gave up on, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct GaveUp {
+    pub(super) place: PlaceId,
+    pub(super) why: Why,
+}
+
+/// Why the engine gave up on a place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Why {
+    /// Hyprland wouldn't run its command.
+    NotStarted,
+    /// Its command ended before it opened a window.
+    Exited,
+    /// It opened no window in time.
+    TimedOut,
+    /// An earlier start of its class opened no window in time, so it isn't
+    /// started.
+    Cancelled,
+}
 
 /// A newly opened window as seen by the matching function.
 #[derive(Debug, Clone)]
@@ -41,25 +78,145 @@ pub(super) enum Matched {
     Unmatched,
 }
 
+/// Every lane of a restore. Its class rules are on from `new` until it's
+/// dropped, including on early error returns.
+pub(super) struct Lanes<'a> {
+    hypr: &'a Hypr,
+    tokens: TokenLane,
+    classes: Vec<ClassLane>,
+}
+
+impl<'a> Lanes<'a> {
+    /// Sorts `starts` into lanes by their launch's identity, and turns each
+    /// class lane's rule on before anything starts.
+    pub(super) fn new(hypr: &'a Hypr, starts: Vec<Start>) -> Self {
+        let (tokens, mut classes) = sort(starts);
+        for lane in &mut classes {
+            lane.set_rule(hypr, true);
+        }
+        Self {
+            hypr,
+            tokens,
+            classes,
+        }
+    }
+
+    /// Starts what it can: everything told by its token, and the first of each
+    /// class.
+    pub(super) fn start(&mut self, now: Instant) -> Vec<GaveUp> {
+        let mut gave_up = self.tokens.start_all(self.hypr, now);
+        for lane in &mut self.classes {
+            gave_up.extend(lane.start_next(self.hypr, now));
+        }
+        gave_up
+    }
+
+    /// Gives up on what has had its time or whose command has ended, and
+    /// starts what's next.
+    pub(super) fn check(&mut self, now: Instant) -> Vec<GaveUp> {
+        let mut gave_up = self.tokens.check(now);
+        for lane in &mut self.classes {
+            gave_up.extend(lane.check(self.hypr, now));
+        }
+        gave_up
+    }
+
+    /// When it next has something to do, if it has anything left.
+    pub(super) fn due(&self) -> Option<Instant> {
+        self.tokens
+            .due()
+            .into_iter()
+            .chain(self.classes.iter().filter_map(ClassLane::due))
+            .min()
+    }
+
+    /// Whether it waits on a command that may end before its window opens,
+    /// which only looking says.
+    pub(super) fn polls(&self) -> bool {
+        !self.tokens.started.is_empty()
+    }
+
+    /// Which place a window that opened is for (`match_window`). A place it
+    /// matches is no longer waited for.
+    pub(super) fn match_window(
+        &mut self,
+        window: &OpenedWindow,
+        spaces: &[Restoring],
+        now: Instant,
+    ) -> Matched {
+        let matched = match_window(window, spaces, &mut self.classes, now);
+        if let Matched::Place(place) = matched {
+            self.tokens.take(place);
+        }
+        matched
+    }
+}
+
+impl Drop for Lanes<'_> {
+    fn drop(&mut self) {
+        for lane in &mut self.classes {
+            lane.set_rule(self.hypr, false);
+        }
+    }
+}
+
+/// Splits `starts` by how their windows are told apart: by their token, or
+/// by their class, with a lane for each class pattern.
+fn sort(starts: Vec<Start>) -> (TokenLane, Vec<ClassLane>) {
+    let mut tokens = TokenLane::default();
+    let mut classes: Vec<ClassLane> = Vec::new();
+    for start in starts {
+        let pattern = match start.launch.identity() {
+            Identity::Token => {
+                tokens.queued.push(start);
+                continue;
+            }
+            Identity::Class(pattern) => pattern.clone(),
+        };
+        match classes.iter_mut().find(|lane| lane.pattern == pattern) {
+            Some(lane) => lane.queued.push_back(start),
+            None => {
+                let idx = classes.len() + 1;
+                classes.push(ClassLane {
+                    pattern,
+                    workspace: format!("{HIDDEN}-{idx}"),
+                    rule_name: format!("{RESTORE_RULE_PREFIX}{idx}"),
+                    rule_on: false,
+                    in_flight: None,
+                    queued: VecDeque::from([start]),
+                });
+            }
+        }
+    }
+    (tokens, classes)
+}
+
 /// Decides which planned place a newly opened window belongs to:
-/// 1. Token first: if `window.token` matches an unclaimed place, claim it.
-/// 2. Class lane fallback: otherwise, find the class lane owning
-///    `window.workspace` with an in-flight start. Take the in-flight place if
-///    still empty, else the first queued place whose `Launch` equals it.
+/// 1. Token first: if `window.token` names an unclaimed place, claim it.
+/// 2. Class lane fallback, in the lane owning `window.workspace`. The start
+///    that opened the window is the one its token names, else the one in
+///    flight. The window takes that start's place if it's still empty, else
+///    the first queued place whose `Launch` equals that start's. So an extra
+///    window from an earlier start never takes the place of the start in
+///    flight.
 /// 3. Otherwise `Matched::Unmatched` (handled by the safety net).
 pub(super) fn match_window(
     window: &OpenedWindow,
     spaces: &[Restoring],
-    class_lanes: &mut [ClassLane],
+    lanes: &mut [ClassLane],
     now: Instant,
 ) -> Matched {
-    if let Some(token) = window.token.as_deref()
-        && let Some((s, n)) = spaces
+    // The place its token names, filled or not: the start that opened it.
+    let from = window.token.as_deref().and_then(|token| {
+        spaces
             .iter()
             .enumerate()
-            .find_map(|(s, space)| Some((s, space.unclaimed_by_token(token)?)))
+            .find_map(|(s, space)| Some((s, space.slot_by_token(token)?)))
+    });
+    if let Some((s, n)) = from
+        && spaces[s].slots[n].address.is_none()
     {
-        for lane in class_lanes.iter_mut() {
+        for lane in lanes.iter_mut() {
             if let Some(in_flight) = &mut lane.in_flight
                 && in_flight.place == (s, n)
             {
@@ -70,218 +227,188 @@ pub(super) fn match_window(
         return Matched::Place((s, n));
     }
 
-    let Some(lane) = class_lanes
+    let Some(lane) = lanes
         .iter_mut()
         .find(|lane| lane.workspace == window.workspace)
     else {
         return Matched::Unmatched;
     };
-    let Some(in_flight) = &mut lane.in_flight else {
+    let in_flight = lane.in_flight.as_ref().map(|f| f.place);
+    let Some(from) = from.or(in_flight) else {
         return Matched::Unmatched;
     };
-    if !in_flight.filled {
-        in_flight.filled = true;
-        in_flight.last_window_at = Some(now);
-        return Matched::Place(in_flight.place);
-    }
-    if let Some(pos) = lane
-        .queued
-        .iter()
-        .position(|&(s, n)| spaces[s].slots[n].launch.as_ref() == Some(&in_flight.launch))
-    {
-        let place = lane.queued.remove(pos).unwrap();
-        in_flight.last_window_at = Some(now);
-        return Matched::Place(place);
-    }
-    Matched::Unmatched
-}
-
-/// Started terminal waiting on `HIDDEN`.
-pub(super) struct StartedTerminal {
-    pub(super) place: PlaceId,
-    pub(super) deadline: Instant,
-    pub(super) guard: RestoreWaitingGuard,
-}
-
-/// All planned terminals, started all at once on `HIDDEN`.
-#[derive(Default)]
-pub(super) struct TerminalLane {
-    pub(super) started: Vec<StartedTerminal>,
-}
-
-impl TerminalLane {
-    pub(super) fn start_all(
-        &mut self,
-        hypr: &Hypr,
-        spaces: &mut [Restoring],
-        opened: &mut HashSet<String>,
-        has_uwsm_app: bool,
-        with_placeholders: bool,
-    ) {
-        let on = format!("{HIDDEN} silent");
-        let now = Instant::now();
-        for (s, space) in spaces.iter_mut().enumerate() {
-            for n in 0..space.slots.len() {
-                let Some(launch @ Launch::Terminal { .. }) = &space.slots[n].launch else {
-                    continue;
-                };
-                let token = &space.slots[n].token;
-                let guard = RestoreWaitingGuard::create(token);
-                let cmd = launch_command(launch, &space.id, token, has_uwsm_app);
-                if let Err(e) = hypr.dispatch(&hypr::exec_on(&cmd, &on)) {
-                    eprintln!("space: warning: {e:#}");
-                    space.finish_slot(hypr, n, None, opened, with_placeholders);
-                    continue;
-                }
-                self.started.push(StartedTerminal {
-                    place: (s, n),
-                    deadline: now + OPEN_TIMEOUT,
-                    guard,
-                });
+    let launch = match &mut lane.in_flight {
+        Some(in_flight) if in_flight.place == from => {
+            if !in_flight.filled {
+                in_flight.filled = true;
+                in_flight.last_window_at = Some(now);
+                return Matched::Place(from);
             }
+            in_flight.launch.clone()
         }
+        _ => match &spaces[from.0].slots[from.1].launch {
+            Some(launch) => launch.clone(),
+            None => return Matched::Unmatched,
+        },
+    };
+    let Some(place) = lane.take_identical(&launch) else {
+        return Matched::Unmatched;
+    };
+    if let Some(in_flight) = &mut lane.in_flight
+        && in_flight.place == from
+    {
+        in_flight.last_window_at = Some(now);
+    }
+    Matched::Place(place)
+}
+
+/// A start told by its token, waiting on `HIDDEN`.
+struct StartedToken {
+    place: PlaceId,
+    deadline: Instant,
+    guard: RestoreWaitingGuard,
+}
+
+/// Every start told by its token, started all at once on `HIDDEN`.
+#[derive(Default)]
+struct TokenLane {
+    queued: Vec<Start>,
+    started: Vec<StartedToken>,
+}
+
+impl TokenLane {
+    fn start_all(&mut self, hypr: &Hypr, now: Instant) -> Vec<GaveUp> {
+        let on = format!("{HIDDEN} silent");
+        let mut gave_up = Vec::new();
+        for start in self.queued.drain(..) {
+            let guard = RestoreWaitingGuard::create(&start.token);
+            if let Err(e) = hypr.dispatch(&hypr::exec_on(&start.command, &on)) {
+                eprintln!("space: warning: {e:#}");
+                gave_up.push(GaveUp {
+                    place: start.place,
+                    why: Why::NotStarted,
+                });
+                continue;
+            }
+            self.started.push(StartedToken {
+                place: start.place,
+                deadline: now + OPEN_TIMEOUT,
+                guard,
+            });
+        }
+        gave_up
     }
 
-    pub(super) fn take(&mut self, place: PlaceId) {
+    fn take(&mut self, place: PlaceId) {
         self.started.retain(|t| t.place != place);
     }
 
-    pub(super) fn check(
-        &mut self,
-        hypr: &Hypr,
-        spaces: &mut [Restoring],
-        opened: &mut HashSet<String>,
-        with_placeholders: bool,
-        now: Instant,
-    ) {
-        let mut i = 0;
-        while i < self.started.len() {
-            if self.started[i].guard.exited_early() {
-                let (s, n) = self.started.remove(i).place;
-                spaces[s].finish_slot(hypr, n, None, opened, with_placeholders);
-            } else if now >= self.started[i].deadline {
-                let (s, n) = self.started.remove(i).place;
-                let workspace = session_workspace(&spaces[s].id, spaces[s].saved.windows[n].tab);
-                eprintln!("space: warning: no terminal yet on {workspace}");
-                spaces[s].finish_slot(hypr, n, None, opened, with_placeholders);
+    fn check(&mut self, now: Instant) -> Vec<GaveUp> {
+        let mut gave_up = Vec::new();
+        self.started.retain(|started| {
+            let why = if started.guard.exited_early() {
+                Why::Exited
+            } else if now >= started.deadline {
+                Why::TimedOut
             } else {
-                i += 1;
-            }
-        }
+                return true;
+            };
+            gave_up.push(GaveUp {
+                place: started.place,
+                why,
+            });
+            false
+        });
+        gave_up
     }
 
-    pub(super) fn due(&self) -> Option<Instant> {
+    fn due(&self) -> Option<Instant> {
         self.started.iter().map(|t| t.deadline).min()
     }
 }
 
-pub(super) struct InFlight {
-    pub(super) place: PlaceId,
-    pub(super) launch: Launch,
-    pub(super) started_at: Instant,
-    pub(super) last_window_at: Option<Instant>,
-    pub(super) filled: bool,
+struct InFlight {
+    place: PlaceId,
+    launch: Launch,
+    started_at: Instant,
+    last_window_at: Option<Instant>,
+    filled: bool,
 }
 
 /// One class pattern's lane: its own hidden workspace, its own Hyprland rule,
 /// and at most one launch in flight at a time.
 pub(super) struct ClassLane {
-    pub(super) pattern: ClassPattern,
-    pub(super) workspace: String,
-    pub(super) rule_name: String,
-    pub(super) rule_on: bool,
-    pub(super) in_flight: Option<InFlight>,
-    pub(super) queued: VecDeque<PlaceId>,
+    pattern: ClassPattern,
+    workspace: String,
+    rule_name: String,
+    rule_on: bool,
+    in_flight: Option<InFlight>,
+    queued: VecDeque<Start>,
 }
 
 impl ClassLane {
-    pub(super) fn has_identical_queued(&self, launch: &Launch, spaces: &[Restoring]) -> bool {
-        self.queued
+    fn has_identical_queued(&self, launch: &Launch) -> bool {
+        self.queued.iter().any(|start| start.launch == *launch)
+    }
+
+    /// Takes the first queued place whose launch equals `launch`, so it isn't
+    /// started.
+    fn take_identical(&mut self, launch: &Launch) -> Option<PlaceId> {
+        let pos = self
+            .queued
             .iter()
-            .any(|&(s, n)| spaces[s].slots[n].launch.as_ref() == Some(launch))
+            .position(|start| start.launch == *launch)?;
+        self.queued.remove(pos).map(|start| start.place)
     }
 
-    pub(super) fn enable_rule(&mut self, hypr: &Hypr) {
-        let rule = hypr::open_class_on(
-            &self.rule_name,
-            self.pattern.as_regex(),
-            &format!("{} silent", self.workspace),
-            true,
-        );
-        if let Err(e) = hypr.eval(&rule) {
-            eprintln!("space: warning: {e:#}");
-        } else {
-            self.rule_on = true;
-        }
-    }
-
-    pub(super) fn disable_rule(&mut self, hypr: &Hypr) {
-        if !self.rule_on {
+    fn set_rule(&mut self, hypr: &Hypr, enabled: bool) {
+        if self.rule_on == enabled {
             return;
         }
-        self.rule_on = false;
         let rule = hypr::open_class_on(
             &self.rule_name,
             self.pattern.as_regex(),
             &format!("{} silent", self.workspace),
-            false,
+            enabled,
         );
-        if let Err(e) = hypr.eval(&rule) {
-            eprintln!("space: warning: {e:#}");
+        match hypr.eval(&rule) {
+            Ok(()) => self.rule_on = enabled,
+            Err(e) => eprintln!("space: warning: {e:#}"),
         }
     }
 
-    pub(super) fn start_next(
-        &mut self,
-        hypr: &Hypr,
-        spaces: &mut [Restoring],
-        opened: &mut HashSet<String>,
-        has_uwsm_app: bool,
-        with_placeholders: bool,
-        now: Instant,
-    ) {
+    /// Starts the next queued place, unless one is in flight. Done, it turns
+    /// its rule off.
+    fn start_next(&mut self, hypr: &Hypr, now: Instant) -> Vec<GaveUp> {
+        let mut gave_up = Vec::new();
         while self.in_flight.is_none() {
-            let Some((s, n)) = self.queued.pop_front() else {
-                self.disable_rule(hypr);
-                return;
+            let Some(start) = self.queued.pop_front() else {
+                self.set_rule(hypr, false);
+                break;
             };
-            let Some(launch) = spaces[s].slots[n].launch.clone() else {
-                continue;
-            };
-            let cmd = launch_command(
-                &launch,
-                &spaces[s].id,
-                &spaces[s].slots[n].token,
-                has_uwsm_app,
-            );
-            if let Err(e) = hypr.dispatch(&hypr::exec(&cmd)) {
+            if let Err(e) = hypr.dispatch(&hypr::exec(&start.command)) {
                 eprintln!("space: warning: {e:#}");
-                spaces[s].finish_slot(hypr, n, None, opened, with_placeholders);
+                gave_up.push(GaveUp {
+                    place: start.place,
+                    why: Why::NotStarted,
+                });
                 continue;
             }
             self.in_flight = Some(InFlight {
-                place: (s, n),
-                launch,
+                place: start.place,
+                launch: start.launch,
                 started_at: now,
                 last_window_at: None,
                 filled: false,
             });
         }
+        gave_up
     }
 
-    pub(super) fn check(
-        &mut self,
-        hypr: &Hypr,
-        spaces: &mut [Restoring],
-        opened: &mut HashSet<String>,
-        has_uwsm_app: bool,
-        with_placeholders: bool,
-        now: Instant,
-    ) {
+    fn check(&mut self, hypr: &Hypr, now: Instant) -> Vec<GaveUp> {
         if let Some(in_flight) = &self.in_flight {
             if in_flight.filled {
-                let identical_waiting = self.has_identical_queued(&in_flight.launch, spaces);
-                let settled = !identical_waiting
+                let settled = !self.has_identical_queued(&in_flight.launch)
                     || in_flight.last_window_at.is_none_or(|at| now >= at + SETTLE);
                 if settled {
                     self.in_flight = None;
@@ -289,89 +416,48 @@ impl ClassLane {
             } else if now >= in_flight.started_at + OPEN_TIMEOUT {
                 // An app that opens no window in time isn't started again for
                 // this class's remaining places.
-                let (s, n) = in_flight.place;
-                let label = window_label(&spaces[s].saved.windows[n]).to_string();
-                eprintln!("space: warning: {label} didn't open a window in time");
+                let mut gave_up = vec![GaveUp {
+                    place: in_flight.place,
+                    why: Why::TimedOut,
+                }];
+                gave_up.extend(self.queued.drain(..).map(|start| GaveUp {
+                    place: start.place,
+                    why: Why::Cancelled,
+                }));
                 self.in_flight = None;
-                spaces[s].finish_slot(hypr, n, None, opened, with_placeholders);
-                for (qs, qn) in std::mem::take(&mut self.queued) {
-                    spaces[qs].finish_slot(hypr, qn, None, opened, with_placeholders);
-                }
-                self.disable_rule(hypr);
-                return;
+                self.set_rule(hypr, false);
+                return gave_up;
             }
         }
         if self.in_flight.is_none() {
-            self.start_next(hypr, spaces, opened, has_uwsm_app, with_placeholders, now);
+            return self.start_next(hypr, now);
         }
+        Vec::new()
     }
 
-    pub(super) fn due(&self, spaces: &[Restoring]) -> Option<Instant> {
+    fn due(&self) -> Option<Instant> {
         let in_flight = self.in_flight.as_ref()?;
-        if in_flight.filled {
-            if self.has_identical_queued(&in_flight.launch, spaces) {
-                Some(in_flight.last_window_at.unwrap_or(in_flight.started_at) + SETTLE)
-            } else {
-                Some(in_flight.last_window_at.unwrap_or(in_flight.started_at))
-            }
+        if !in_flight.filled {
+            return Some(in_flight.started_at + OPEN_TIMEOUT);
+        }
+        let last = in_flight.last_window_at.unwrap_or(in_flight.started_at);
+        if self.has_identical_queued(&in_flight.launch) {
+            Some(last + SETTLE)
         } else {
-            Some(in_flight.started_at + OPEN_TIMEOUT)
+            Some(last)
         }
     }
 }
 
-/// Ensures every class lane's Hyprland rule is disabled on drop (including on
-/// early error returns).
-pub(super) struct LaneRules<'a> {
-    pub(super) hypr: &'a Hypr,
-    pub(super) lanes: Vec<ClassLane>,
-}
-
-impl Drop for LaneRules<'_> {
-    fn drop(&mut self) {
-        for lane in &mut self.lanes {
-            lane.disable_rule(self.hypr);
-        }
-    }
-}
-
-pub(super) fn build_class_lanes(spaces: &[Restoring]) -> Vec<ClassLane> {
-    let mut lanes: Vec<ClassLane> = Vec::new();
-    for (s, space) in spaces.iter().enumerate() {
-        for (n, slot) in space.slots.iter().enumerate() {
-            let Some(pattern) = slot.launch.as_ref().and_then(Launch::class) else {
-                continue;
-            };
-            match lanes.iter_mut().find(|lane| &lane.pattern == pattern) {
-                Some(lane) => lane.queued.push_back((s, n)),
-                None => {
-                    let idx = lanes.len() + 1;
-                    let mut queued = VecDeque::new();
-                    queued.push_back((s, n));
-                    lanes.push(ClassLane {
-                        pattern: pattern.clone(),
-                        workspace: format!("{HIDDEN}-{idx}"),
-                        rule_name: format!("{RESTORE_RULE_PREFIX}{idx}"),
-                        rule_on: false,
-                        in_flight: None,
-                        queued,
-                    });
-                }
-            }
-        }
-    }
-    lanes
-}
-
-/// Ephemeral marker created while waiting for a restored terminal window.
+/// Ephemeral marker created while waiting for a window told by its token.
 /// `space shell --exec` removes it if the command exits before mapping a
 /// window, letting `space restore` stop waiting for it immediately.
-pub(super) struct RestoreWaitingGuard {
-    pub(super) path: Option<PathBuf>,
+struct RestoreWaitingGuard {
+    path: Option<PathBuf>,
 }
 
 impl RestoreWaitingGuard {
-    pub(super) fn create(token: &str) -> Self {
+    fn create(token: &str) -> Self {
         let Some(path) = shell::restore_waiting_path(token) else {
             return Self { path: None };
         };
@@ -384,7 +470,7 @@ impl RestoreWaitingGuard {
         }
     }
 
-    pub(super) fn exited_early(&self) -> bool {
+    fn exited_early(&self) -> bool {
         self.path.as_ref().is_some_and(|path| !path.exists())
     }
 }
@@ -402,79 +488,116 @@ mod tests {
     use super::*;
     use crate::session;
 
-    #[test]
-    fn match_window_claims_by_token_then_identical_lane_places() {
-        let files_launch = Launch::DesktopEntry {
-            id: "files".into(),
-            class: ClassPattern::exact("Files"),
-        };
-        let browser_a = Launch::App {
-            argv: vec!["chromium".into(), "https://a/".into()],
+    fn browser(url: &str) -> Launch {
+        Launch::App {
+            argv: vec!["chromium".into(), url.into()],
             cwd: None,
             class: ClassPattern::exact("chromium"),
-        };
-        let browser_b = Launch::App {
-            argv: vec!["chromium".into(), "https://b/".into()],
-            cwd: None,
-            class: ClassPattern::exact("chromium"),
-        };
-        let dummy_win = session::Window {
+        }
+    }
+
+    /// One space with a window for each of `launches`.
+    fn space(launches: Vec<Launch>) -> Restoring {
+        let window = session::Window {
             tab: 1,
             kind: session::WindowKind::App(session::App::default()),
             address: String::new(),
             floating: None,
             fullscreen: 0,
         };
-        let mut spaces = vec![Restoring::new(
+        Restoring::new(
             session::Space {
-                windows: vec![
-                    dummy_win.clone(),
-                    dummy_win.clone(),
-                    dummy_win.clone(),
-                    dummy_win,
-                ],
+                windows: vec![window; launches.len()],
                 ..Default::default()
             },
             "s1".into(),
             1,
-            vec![
-                Some(files_launch.clone()),
-                Some(files_launch.clone()),
-                Some(browser_a.clone()),
-                Some(browser_b.clone()),
-            ],
+            launches.into_iter().map(Some).collect(),
             1,
             1,
-        )];
-        let mut lanes = build_class_lanes(&spaces);
+        )
+    }
+
+    /// Each planned window of `spaces`, to start.
+    fn starts(spaces: &[Restoring]) -> Vec<Start> {
+        let mut starts = Vec::new();
+        for (s, space) in spaces.iter().enumerate() {
+            for (n, slot) in space.slots.iter().enumerate() {
+                if let Some(launch) = &slot.launch {
+                    starts.push(Start {
+                        place: (s, n),
+                        launch: launch.clone(),
+                        token: slot.token.clone(),
+                        command: String::new(),
+                    });
+                }
+            }
+        }
+        starts
+    }
+
+    /// Puts a lane's next queued place in flight, as if just started.
+    fn start_next(lane: &mut ClassLane, now: Instant) -> PlaceId {
+        let start = lane.queued.pop_front().unwrap();
+        lane.in_flight = Some(InFlight {
+            place: start.place,
+            launch: start.launch,
+            started_at: now,
+            last_window_at: None,
+            filled: false,
+        });
+        start.place
+    }
+
+    fn opened(address: &str, lane: &ClassLane, token: Option<&str>) -> OpenedWindow {
+        OpenedWindow {
+            address: address.into(),
+            workspace: lane.workspace.clone(),
+            token: token.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn sorts_starts_into_lanes_by_identity() {
+        let terminal = Launch::Terminal {
+            dir: "/".into(),
+            run: super::super::plan::TerminalRun::Plain,
+        };
+        let spaces = vec![space(vec![
+            terminal.clone(),
+            browser("https://a/"),
+            terminal,
+            browser("https://b/"),
+        ])];
+        let (tokens, classes) = sort(starts(&spaces));
+        let told_by_token: Vec<PlaceId> = tokens.queued.iter().map(|s| s.place).collect();
+        assert_eq!(told_by_token, [(0, 0), (0, 2)]);
+        assert_eq!(classes.len(), 1, "one lane for chromium's class");
+        assert_eq!(classes[0].queued.len(), 2);
+    }
+
+    #[test]
+    fn match_window_claims_by_token_then_identical_lane_places() {
+        let files_launch = Launch::DesktopEntry {
+            id: "files".into(),
+            class: ClassPattern::exact("Files"),
+        };
+        let mut spaces = vec![space(vec![
+            files_launch.clone(),
+            files_launch,
+            browser("https://a/"),
+            browser("https://b/"),
+        ])];
+        let (_, mut lanes) = sort(starts(&spaces));
         assert_eq!(lanes.len(), 2);
 
         let now = Instant::now();
-        // Start first place in each lane.
-        let p0 = lanes[0].queued.pop_front().unwrap();
-        lanes[0].in_flight = Some(InFlight {
-            place: p0,
-            launch: files_launch.clone(),
-            started_at: now,
-            last_window_at: None,
-            filled: false,
-        });
-        let p2 = lanes[1].queued.pop_front().unwrap();
-        lanes[1].in_flight = Some(InFlight {
-            place: p2,
-            launch: browser_a.clone(),
-            started_at: now,
-            last_window_at: None,
-            filled: false,
-        });
+        assert_eq!(start_next(&mut lanes[0], now), (0, 0));
+        assert_eq!(start_next(&mut lanes[1], now), (0, 2));
 
         // First Files window arrives with token -> claims (0, 0).
         let tok0 = spaces[0].slots[0].token.clone();
-        let w1 = OpenedWindow {
-            address: "0x1".into(),
-            workspace: lanes[0].workspace.clone(),
-            token: Some(tok0.clone()),
-        };
+        let w1 = opened("0x1", &lanes[0], Some(&tok0));
         assert_eq!(
             match_window(&w1, &spaces, &mut lanes, now),
             Matched::Place((0, 0))
@@ -483,11 +606,7 @@ mod tests {
 
         // Second Files window from the same start carries the SAME token (now
         // already claimed) -> falls back to lane and claims identical queued (0, 1)!
-        let w2 = OpenedWindow {
-            address: "0x2".into(),
-            workspace: lanes[0].workspace.clone(),
-            token: Some(tok0),
-        };
+        let w2 = opened("0x2", &lanes[0], Some(&tok0));
         assert_eq!(
             match_window(&w2, &spaces, &mut lanes, now),
             Matched::Place((0, 1))
@@ -496,22 +615,14 @@ mod tests {
         assert!(lanes[0].queued.is_empty());
 
         // Third extra Files window has no remaining identical place -> Unmatched (safety net).
-        let w3 = OpenedWindow {
-            address: "0x3".into(),
-            workspace: lanes[0].workspace.clone(),
-            token: None,
-        };
+        let w3 = opened("0x3", &lanes[0], None);
         assert_eq!(
             match_window(&w3, &spaces, &mut lanes, now),
             Matched::Unmatched
         );
 
         // Browser A opens without token (running instance) -> fills in-flight (0, 2).
-        let b1 = OpenedWindow {
-            address: "0x4".into(),
-            workspace: lanes[1].workspace.clone(),
-            token: None,
-        };
+        let b1 = opened("0x4", &lanes[1], None);
         assert_eq!(
             match_window(&b1, &spaces, &mut lanes, now),
             Matched::Place((0, 2))
@@ -519,15 +630,60 @@ mod tests {
         spaces[0].slots[2].address = Some("0x4".into());
 
         // Extra browser window must NOT steal Browser B (different URLs -> Launch !=).
-        let b_extra = OpenedWindow {
-            address: "0x5".into(),
-            workspace: lanes[1].workspace.clone(),
-            token: None,
-        };
+        let b_extra = opened("0x5", &lanes[1], None);
         assert_eq!(
             match_window(&b_extra, &spaces, &mut lanes, now),
             Matched::Unmatched
         );
         assert_eq!(lanes[1].queued.len(), 1);
+    }
+
+    #[test]
+    fn an_earlier_starts_late_window_never_takes_the_place_in_flight() {
+        let mut spaces = vec![space(vec![
+            browser("https://a/"),
+            browser("https://b/"),
+            browser("https://a/"),
+        ])];
+        let (_, mut lanes) = sort(starts(&spaces));
+        let now = Instant::now();
+
+        // A's window opens and claims its place; nothing queued is
+        // identical to it but (0, 2), so the lane moves on once settled.
+        assert_eq!(start_next(&mut lanes[0], now), (0, 0));
+        let tok_a = spaces[0].slots[0].token.clone();
+        let a = opened("0x1", &lanes[0], Some(&tok_a));
+        assert_eq!(
+            match_window(&a, &spaces, &mut lanes, now),
+            Matched::Place((0, 0))
+        );
+        spaces[0].slots[0].address = Some("0x1".into());
+        lanes[0].in_flight = None;
+        assert_eq!(start_next(&mut lanes[0], now), (0, 1));
+
+        // A opens a second window late, while B is in flight: it takes the
+        // place identical to A's, not B's.
+        let a_late = opened("0x2", &lanes[0], Some(&tok_a));
+        assert_eq!(
+            match_window(&a_late, &spaces, &mut lanes, now),
+            Matched::Place((0, 2))
+        );
+        spaces[0].slots[2].address = Some("0x2".into());
+
+        // And a third has nowhere to go, rather than taking B's.
+        let a_later = opened("0x3", &lanes[0], Some(&tok_a));
+        assert_eq!(
+            match_window(&a_later, &spaces, &mut lanes, now),
+            Matched::Unmatched
+        );
+        assert!(!lanes[0].in_flight.as_ref().unwrap().filled);
+
+        // B's own window still finds its place.
+        let tok_b = spaces[0].slots[1].token.clone();
+        let b = opened("0x4", &lanes[0], Some(&tok_b));
+        assert_eq!(
+            match_window(&b, &spaces, &mut lanes, now),
+            Matched::Place((0, 1))
+        );
     }
 }

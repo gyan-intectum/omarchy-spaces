@@ -576,7 +576,9 @@ mod tests {
             "special:omarchy-spaces-1 silent",
             true,
         );
-        assert!(rule_on.contains("_G.__omarchy_spaces_restore_rules[\"omarchy-spaces-restore-1\"]"));
+        assert!(
+            rule_on.contains("_G.__omarchy_spaces_restore_rules[\"omarchy-spaces-restore-1\"]")
+        );
         assert!(rule_on.contains("enabled = true"));
         let rule_off = open_class_on(
             "omarchy-spaces-restore-1",

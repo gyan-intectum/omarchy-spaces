@@ -81,11 +81,8 @@ pub trait BrowserAdapter: Sync {
     fn class_pattern(&self, browser: &Browser) -> ClassPattern;
     /// The command `argv` that opens a saved window again, or `None` when
     /// there's nothing to open or no program to open it with.
-    fn browser_command(
-        &self,
-        browser: &Browser,
-        entries: &desktop::Entries,
-    ) -> Option<Vec<String>>;
+    fn browser_command(&self, browser: &Browser, entries: &desktop::Entries)
+    -> Option<Vec<String>>;
     /// Whether opening its windows again is left to the browser.
     fn opens_itself(&self, browser: &Browser) -> bool;
 }
@@ -445,7 +442,10 @@ mod tests {
     #[test]
     fn chromium_class_patterns() {
         let mut b = browser(&["https://x/"], 0);
-        assert_eq!(chromium::CHROMIUM.class_pattern(&b).as_regex(), "^chromium$");
+        assert_eq!(
+            chromium::CHROMIUM.class_pattern(&b).as_regex(),
+            "^chromium$"
+        );
         b.class = "google-chrome".into();
         assert_eq!(
             chromium::CHROMIUM.class_pattern(&b).as_regex(),

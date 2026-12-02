@@ -1937,9 +1937,8 @@ fn restore_shows_a_slow_terminals_tab_with_its_placeholder() {
     let (&placeholder, _) = hypr.titles.iter().next().unwrap();
     let terminal = hypr.addresses[0];
     assert_ne!(terminal, placeholder);
-    let shown = format!(
-        r#"workspace = "name:s1:1", follow = false, window = "address:0x{placeholder:x}""#
-    );
+    let shown =
+        format!(r#"workspace = "name:s1:1", follow = false, window = "address:0x{placeholder:x}""#);
     assert!(hypr.evaluated[0].contains(&shown), "{}", hypr.evaluated[0]);
     let away = format!(
         r#"workspace = "special:omarchy-spaces", follow = false, window = "address:0x{placeholder:x}""#
@@ -3280,10 +3279,11 @@ fn watch_saves_and_restores_reported_non_terminal_app() {
 
     // 2. A reported `restore` runs its own argv + cwd, not the desktop entry.
     let env2 = Env::new();
-    env2.hypr.lock().unwrap().custom_apps.insert(
-        "/opt/zathura-resume".into(),
-        "org.pwmt.zathura".into(),
-    );
+    env2.hypr
+        .lock()
+        .unwrap()
+        .custom_apps
+        .insert("/opt/zathura-resume".into(), "org.pwmt.zathura".into());
     fs::create_dir_all(env2.state()).unwrap();
     let mut prev: Value = serde_json::from_str(&saved_text).unwrap();
     prev["instance"] = json!("before");
@@ -3294,10 +3294,7 @@ fn watch_saves_and_restores_reported_non_terminal_app() {
     let hypr = env2.hypr.lock().unwrap();
     assert_eq!(hypr.windows, ["s1:1"]);
     assert!(hypr.classes_on.is_empty());
-    let expected = format!(
-        "cd -- '{}' && export SPACES_RESTORE=",
-        docs.display()
-    );
+    let expected = format!("cd -- '{}' && export SPACES_RESTORE=", docs.display());
     assert!(
         hypr.dispatched.iter().any(|d| d.contains(&expected)
             && d.contains("'/opt/zathura-resume' '/secret-token/doc.pdf'")),
@@ -3305,7 +3302,10 @@ fn watch_saves_and_restores_reported_non_terminal_app() {
         hypr.dispatched
     );
     assert!(
-        !hypr.dispatched.iter().any(|d| d.contains("zathura.desktop")),
+        !hypr
+            .dispatched
+            .iter()
+            .any(|d| d.contains("zathura.desktop")),
         "reported restore must beat desktop entry"
     );
 
@@ -3321,7 +3321,10 @@ fn watch_saves_and_restores_reported_non_terminal_app() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stdout.contains("Restored 0 spaces"), "{stdout}");
     assert!(stderr.contains("org.pwmt.zathura"), "{stderr}");
-    assert!(!stderr.contains("secret-token"), "must never log command: {stderr}");
+    assert!(
+        !stderr.contains("secret-token"),
+        "must never log command: {stderr}"
+    );
     assert!(env3.hypr.lock().unwrap().windows.is_empty());
 }
 
@@ -3356,7 +3359,11 @@ fn restore_opens_desktop_entry_apps_and_fills_multiple_windows_from_one_start() 
         .iter()
         .filter(|d| d.contains("'files.desktop'"))
         .count();
-    assert_eq!(starts, 1, "one start filled both places: {:#?}", hypr.dispatched);
+    assert_eq!(
+        starts, 1,
+        "one start filled both places: {:#?}",
+        hypr.dispatched
+    );
 }
 
 #[test]
@@ -3371,7 +3378,10 @@ fn watch_brings_out_strays_and_disables_leftover_restore_rules() {
         let deadline = Instant::now() + within;
         while Instant::now() < deadline {
             let hypr = env.hypr.lock().unwrap();
-            let no_hidden = !hypr.windows.iter().any(|w| w.starts_with("special:omarchy-spaces"));
+            let no_hidden = !hypr
+                .windows
+                .iter()
+                .any(|w| w.starts_with("special:omarchy-spaces"));
             let no_rules = hypr.classes_on.is_empty();
             if no_hidden && no_rules {
                 return true;
