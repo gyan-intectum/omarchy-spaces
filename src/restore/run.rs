@@ -47,7 +47,7 @@ const PLACEHOLDER_DRAIN: Duration = Duration::from_millis(500);
 pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
     // A mistake in the config shouldn't cost you your spaces.
     let config = Config::load_or_default();
-    if auto && !config.restore.auto {
+    if auto && !config.restore.enabled {
         return Ok(());
     }
     let hypr = Hypr::from_env()?;
@@ -67,7 +67,7 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
     let _running = Running::mark(&paths::restoring_file());
 
     let entries = desktop::Entries::load();
-    let plan_env = PlanEnv::live(&config, &entries);
+    let plan_env = PlanEnv::live(&entries);
     let has_uwsm_app = plan_env.has_uwsm_app;
 
     // Plan every window before reserving any space ID, dropping spaces with

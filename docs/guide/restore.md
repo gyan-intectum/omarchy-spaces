@@ -21,7 +21,7 @@ If a browser is set to continue where you left off, its windows are left to it. 
 
 An app you have Hyprland start when you log in (`~/.config/hypr/autostart.lua`) opens twice if Spaces opens it again too.
 
-Each part can be turned off in the [config](configuration.md). Capture ignores `restore.browsers` and `restore.apps`, so changing them takes effect at the next restore rather than once windows have been saved again. `restore.apps = false` turns off desktop-entry detection only; windows that report their own `restore` command still come back.
+It's all or nothing: `enabled = false` in the [config](configuration.md) turns it off.
 
 ## Giving an app its own resume command
 
@@ -59,7 +59,7 @@ To open your spaces again, Spaces saves what's in them as you go: terminals' fol
 
 ## Opening an earlier session
 
-`space restore` opens the spaces from before the last restart again, even with `auto = false`. To open an earlier session, give it one of the files in `sessions/`:
+`space restore` opens the spaces from before the last restart again, even with `enabled = false`. To open an earlier session, give it one of the files in `sessions/`:
 
 ```sh
 space restore ~/.local/state/omarchy-spaces/sessions/<file>

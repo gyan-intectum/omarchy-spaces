@@ -115,7 +115,7 @@ enum Cmd {
         /// ~/.local/state/omarchy-spaces/sessions/.
         file: Option<PathBuf>,
         /// Run by the plugin on startup: does nothing when `[restore]` sets
-        /// `auto = false`.
+        /// `enabled = false`.
         #[arg(long, hide = true)]
         auto: bool,
     },

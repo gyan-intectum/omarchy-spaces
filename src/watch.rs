@@ -130,8 +130,9 @@ pub fn watch(sounds: bool) -> Result<()> {
 
     loop {
         let now = Instant::now();
-        let restore_auto = config.as_ref().is_none_or(|c| c.restore.auto);
-        let restoring = restore_wait.restoring(restore::running(), restore_auto, &state_dir, now);
+        let restore_enabled = config.as_ref().is_none_or(|c| c.restore.enabled);
+        let restoring =
+            restore_wait.restoring(restore::running(), restore_enabled, &state_dir, now);
         let restore_ended = was_restoring && !restoring;
         was_restoring = restoring;
         if restore_ended {
@@ -474,9 +475,9 @@ fn update_status_since(
 ///
 /// At login, `space watch` can start serving `space events` moments before the
 /// plugin runs `space restore --auto`. When `session-previous.json` is waiting
-/// and `[restore] auto` is enabled, report `restoring = true` until `space
-/// restore` starts and finishes, the saved session disappears, `auto` is
-/// disabled, or `PENDING_RESTORE` elapses.
+/// and `[restore] enabled` is on, report `restoring = true` until `space
+/// restore` starts and finishes, the saved session disappears, restore is
+/// turned off, or `PENDING_RESTORE` elapses.
 struct RestoreWait {
     pending: bool,
     started_at: Instant,
@@ -493,7 +494,7 @@ impl RestoreWait {
     fn restoring(
         &mut self,
         running: bool,
-        restore_auto: bool,
+        restore_enabled: bool,
         state_dir: &Path,
         now: Instant,
     ) -> bool {
@@ -502,7 +503,7 @@ impl RestoreWait {
             return true;
         }
         if self.pending
-            && (!restore_auto
+            && (!restore_enabled
                 || now.duration_since(self.started_at) >= PENDING_RESTORE
                 || session::previous(state_dir).ok().flatten().is_none())
         {
@@ -664,7 +665,7 @@ mod tests {
         assert!(wait.restoring(true, true, dir.path(), t0 + Duration::from_secs(1)));
         assert!(!wait.restoring(false, true, dir.path(), t0 + Duration::from_secs(2)));
 
-        // Disabling `restore.auto` clears pending immediately.
+        // Turning `restore.enabled` off clears pending immediately.
         let mut disabled = RestoreWait::new(dir.path(), t0);
         assert!(!disabled.restoring(false, false, dir.path(), t0));
 

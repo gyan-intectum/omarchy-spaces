@@ -1956,133 +1956,117 @@ fn restore_shows_a_slow_terminals_tab_with_its_placeholder() {
 #[test]
 fn restore_picks_up_conversations_where_they_were() {
     let id = "be6fb713-2beb-4233-86c2-266ee407ec56";
-    for resume in [true, false] {
-        let env = Env::new();
-        let notes = env.dir("notes");
-        env.write_config(&format!("[restore]\nagents = {resume}\n"));
-        fs::create_dir_all(env.state()).unwrap();
-        let talk =
-            |id: &str, folder: &Path| json!({ "agent": "claude", "id": id, "folder": folder });
-        let saved = json!({ "instance": "before", "spaces": [{ "windows": [
-            { "tab": 1, "terminal": { "folder": notes, "conversation": talk(id, &notes) } },
-            { "tab": 2, "terminal": { "folder": notes, "conversation": talk("x; rm -rf ~", &notes) } },
-            { "tab": 3, "terminal": { "folder": notes.join("gone"),
-              "conversation": talk(id, &notes.join("gone")) } },
-        ] }] });
-        fs::write(env.state().join("session.json"), saved.to_string()).unwrap();
-        env.ok(&["restore"]);
-        let noted = |file: &str| fs::read_to_string(env.home().join(file)).unwrap();
-        let space = env!("CARGO_BIN_EXE_space");
-        let first = if resume {
-            format!("claude {id}")
-        } else {
-            String::new()
-        };
-        assert_eq!(noted("resumed"), format!("{first}\n\n\n"));
-        assert_eq!(
-            noted("ran"),
-            format!("{space} shell\n{space} shell\n{space} shell\n")
-        );
-    }
+    let env = Env::new();
+    let notes = env.dir("notes");
+    fs::create_dir_all(env.state()).unwrap();
+    let talk = |id: &str, folder: &Path| json!({ "agent": "claude", "id": id, "folder": folder });
+    let saved = json!({ "instance": "before", "spaces": [{ "windows": [
+        { "tab": 1, "terminal": { "folder": notes, "conversation": talk(id, &notes) } },
+        { "tab": 2, "terminal": { "folder": notes, "conversation": talk("x; rm -rf ~", &notes) } },
+        { "tab": 3, "terminal": { "folder": notes.join("gone"),
+          "conversation": talk(id, &notes.join("gone")) } },
+    ] }] });
+    fs::write(env.state().join("session.json"), saved.to_string()).unwrap();
+    env.ok(&["restore"]);
+    let noted = |file: &str| fs::read_to_string(env.home().join(file)).unwrap();
+    let space = env!("CARGO_BIN_EXE_space");
+    assert_eq!(noted("resumed"), format!("claude {id}\n\n\n"));
+    assert_eq!(
+        noted("ran"),
+        format!("{space} shell\n{space} shell\n{space} shell\n")
+    );
 }
 
 #[test]
 fn restore_opens_the_browsers_windows_among_the_terminals() {
-    for wanted in [true, false] {
-        let env = Env::new();
-        let notes = env.dir("notes");
-        env.hypr.lock().unwrap().layouts = true;
-        env.write_config(&format!("[restore]\nbrowsers = {wanted}\n"));
-        let entry = env.home().join(".local/share/applications/sh.desktop");
-        fs::write(entry, "[Desktop Entry]\nExec=sh\n").unwrap();
-        fs::create_dir_all(env.state()).unwrap();
-        let saved = json!({ "instance": "before", "spaces": [
-            {
-                "layouts": { "1": { "tiles":
-                    { "split": "right", "share": 0.4, "first": [1], "second": [0] } } },
-                "windows": [
-                    { "tab": 1, "terminal": { "folder": notes } },
-                    { "tab": 1, "browser": { "name": "chromium", "profile": "Default",
-                        "urls": ["https://a/", "https://b/"], "tab": 1 } },
-                ],
-            },
-            { "name": "Reading", "windows": [{ "tab": 2, "browser":
-                { "name": "chromium", "profile": "Default", "urls": ["https://c/"] } }] },
-            { "windows": [
-                { "tab": 1, "browser": { "name": "google-chrome", "class": "google-chrome",
-                    "profile": "Profile 1", "urls": ["https://d/"] } },
-                // An app that's installed, but no browser.
-                { "tab": 2, "browser": { "name": "sh", "profile": "Default",
-                    "urls": ["https://e/"] } },
-            ] },
-        ] });
-        fs::write(env.state().join("session.json"), saved.to_string()).unwrap();
-        env.ok(&["restore"]);
-        let hypr = env.hypr.lock().unwrap();
-        assert!(hypr.classes_on.is_empty(), "all rules are gone");
-        // What they held is only noted as restored if it actually opened.
-        let kept = fs::read_to_string(env.state().join("session-restored.json")).unwrap();
-        assert_eq!(kept.contains("https://"), wanted, "{kept}");
-        if !wanted {
-            assert_eq!(hypr.windows, ["s1:1"]);
-            continue;
-        }
-        let mut windows = hypr.windows.clone();
-        windows.sort();
-        assert_eq!(windows, ["s1:1", "s1:1", "s2:2", "s3:1"]);
-        // One placeholder per launched window (none for the skipped `sh` entry).
-        assert_eq!(hypr.placeholders.len(), 4, "{:?}", hypr.placeholders);
-        let terminal = hypr
-            .addresses
+    let env = Env::new();
+    let notes = env.dir("notes");
+    env.hypr.lock().unwrap().layouts = true;
+    let entry = env.home().join(".local/share/applications/sh.desktop");
+    fs::write(entry, "[Desktop Entry]\nExec=sh\n").unwrap();
+    fs::create_dir_all(env.state()).unwrap();
+    let saved = json!({ "instance": "before", "spaces": [
+        {
+            "layouts": { "1": { "tiles":
+                { "split": "right", "share": 0.4, "first": [1], "second": [0] } } },
+            "windows": [
+                { "tab": 1, "terminal": { "folder": notes } },
+                { "tab": 1, "browser": { "name": "chromium", "profile": "Default",
+                    "urls": ["https://a/", "https://b/"], "tab": 1 } },
+            ],
+        },
+        { "name": "Reading", "windows": [{ "tab": 2, "browser":
+            { "name": "chromium", "profile": "Default", "urls": ["https://c/"] } }] },
+        { "windows": [
+            { "tab": 1, "browser": { "name": "google-chrome", "class": "google-chrome",
+                "profile": "Profile 1", "urls": ["https://d/"] } },
+            // An app that's installed, but no browser.
+            { "tab": 2, "browser": { "name": "sh", "profile": "Default",
+                "urls": ["https://e/"] } },
+        ] },
+    ] });
+    fs::write(env.state().join("session.json"), saved.to_string()).unwrap();
+    env.ok(&["restore"]);
+    let hypr = env.hypr.lock().unwrap();
+    assert!(hypr.classes_on.is_empty(), "all rules are gone");
+    // What they held is only noted as restored if it actually opened.
+    let kept = fs::read_to_string(env.state().join("session-restored.json")).unwrap();
+    assert!(kept.contains("https://a/"), "{kept}");
+    assert!(!kept.contains("https://e/"), "{kept}");
+    let mut windows = hypr.windows.clone();
+    windows.sort();
+    assert_eq!(windows, ["s1:1", "s1:1", "s2:2", "s3:1"]);
+    // One placeholder per launched window (none for the skipped `sh` entry).
+    assert_eq!(hypr.placeholders.len(), 4, "{:?}", hypr.placeholders);
+    let terminal = hypr
+        .addresses
+        .iter()
+        .zip(&hypr.windows)
+        .find_map(|(&a, w)| (w == "s1:1" && !hypr.classes.contains_key(&a)).then_some(a))
+        .unwrap();
+    let browser = hypr
+        .addresses
+        .iter()
+        .zip(&hypr.windows)
+        .find_map(|(&a, w)| {
+            (w == "s1:1" && hypr.classes.get(&a).map(String::as_str) == Some("chromium"))
+                .then_some(a)
+        })
+        .unwrap();
+    let (&placeholder, _) = hypr
+        .titles
+        .iter()
+        .find(|(_, title)| title.ends_with("-s1-1"))
+        .unwrap();
+    let ph_split =
+        format!(r#"split("address:0x{placeholder:x}", "address:0x{terminal:x}", "r", 0.8000)"#);
+    assert!(
+        hypr.evaluated.iter().any(|s| s.contains(&ph_split)),
+        "s1:1 should reveal with browser placeholder first: {:#?}",
+        hypr.evaluated
+    );
+    let split = format!(r#"split("address:0x{browser:x}", "address:0x{terminal:x}", "r", 0.8000)"#);
+    let away = format!(
+        r#"go(hl.dsp.window.move({{ workspace = "special:omarchy-spaces", follow = false, window = "address:0x{placeholder:x}" }}))"#
+    );
+    assert!(
+        hypr.evaluated
             .iter()
-            .zip(&hypr.windows)
-            .find_map(|(&a, w)| (w == "s1:1" && !hypr.classes.contains_key(&a)).then_some(a))
-            .unwrap();
-        let browser = hypr
-            .addresses
-            .iter()
-            .zip(&hypr.windows)
-            .find_map(|(&a, w)| {
-                (w == "s1:1" && hypr.classes.get(&a).map(String::as_str) == Some("chromium"))
-                    .then_some(a)
-            })
-            .unwrap();
-        let (&placeholder, _) = hypr
-            .titles
-            .iter()
-            .find(|(_, title)| title.ends_with("-s1-1"))
-            .unwrap();
-        let ph_split =
-            format!(r#"split("address:0x{placeholder:x}", "address:0x{terminal:x}", "r", 0.8000)"#);
-        assert!(
-            hypr.evaluated.iter().any(|s| s.contains(&ph_split)),
-            "s1:1 should reveal with browser placeholder first: {:#?}",
-            hypr.evaluated
-        );
-        let split =
-            format!(r#"split("address:0x{browser:x}", "address:0x{terminal:x}", "r", 0.8000)"#);
-        let away = format!(
-            r#"go(hl.dsp.window.move({{ workspace = "special:omarchy-spaces", follow = false, window = "address:0x{placeholder:x}" }}))"#
-        );
-        assert!(
-            hypr.evaluated
-                .iter()
-                .any(|s| s.contains(&split) && s.contains(&away)),
-            "browser should swap placeholder out in one arrange script: {:#?}",
-            hypr.evaluated
-        );
-        let opened = "'--new-window' 'https://b/' 'https://a/'";
-        assert!(hypr.dispatched.iter().any(|d| d.contains(opened)));
-        let opened = "'chrome-stub' '--profile-directory=Profile 1' '--new-window' 'https://d/'";
-        assert!(hypr.dispatched.iter().any(|d| d.contains(opened)));
-    }
+            .any(|s| s.contains(&split) && s.contains(&away)),
+        "browser should swap placeholder out in one arrange script: {:#?}",
+        hypr.evaluated
+    );
+    let opened = "'--new-window' 'https://b/' 'https://a/'";
+    assert!(hypr.dispatched.iter().any(|d| d.contains(opened)));
+    let opened = "'chrome-stub' '--profile-directory=Profile 1' '--new-window' 'https://d/'";
+    assert!(hypr.dispatched.iter().any(|d| d.contains(opened)));
 }
 
 #[test]
 fn restore_gets_by_without_a_config_it_can_read() {
     let env = Env::new();
     let notes = env.dir("notes");
-    env.write_config("[restore]\nauto = 'perhaps'\n");
+    env.write_config("[restore]\nenabled = 'perhaps'\n");
     fs::create_dir_all(env.state()).unwrap();
     let saved = json!({ "instance": "before", "spaces": [
         { "windows": [{ "tab": 1, "terminal": { "folder": notes } }] },
@@ -2093,10 +2077,10 @@ fn restore_gets_by_without_a_config_it_can_read() {
 }
 
 #[test]
-fn restore_auto_skips_when_disabled_but_manual_still_works() {
+fn restore_skips_at_login_when_disabled_but_manual_still_works() {
     let env = Env::new();
     let notes = env.dir("notes");
-    env.write_config("[restore]\nauto = false\n");
+    env.write_config("[restore]\nenabled = false\n");
     fs::create_dir_all(env.state()).unwrap();
     let saved = json!({ "instance": "before", "spaces": [
         { "name": "Work", "windows": [{ "tab": 1, "terminal": { "folder": notes } }] },
@@ -3163,12 +3147,9 @@ fn ls_without_hyprland_lists_what_it_remembers() {
 }
 
 #[test]
-fn watch_captures_browsers_ignoring_config_so_toggling_takes_effect_at_restore() {
-    for config in [
-        "",
-        "[restore]\nbrowsers = false\n",
-        "[restore]\nbrowsers = ",
-    ] {
+fn watch_captures_browsers_even_with_restore_off() {
+    // `space restore` still opens them when you ask.
+    for config in ["", "[restore]\nenabled = false\n", "[restore]\nenabled = "] {
         let env = Env::new();
         env.write_config(config);
         env.add_terminal("s1:1", &env.dir("app"));
@@ -3297,10 +3278,8 @@ fn watch_saves_and_restores_reported_non_terminal_app() {
     );
     drop(watch);
 
-    // 2. Even with `restore.apps = false`, a reported `restore` still runs its
-    //    own argv + cwd (not the desktop entry).
+    // 2. A reported `restore` runs its own argv + cwd, not the desktop entry.
     let env2 = Env::new();
-    env2.write_config("[restore]\napps = false\n");
     env2.hypr.lock().unwrap().custom_apps.insert(
         "/opt/zathura-resume".into(),
         "org.pwmt.zathura".into(),
@@ -3348,25 +3327,15 @@ fn watch_saves_and_restores_reported_non_terminal_app() {
 
 #[test]
 fn restore_opens_desktop_entry_apps_and_fills_multiple_windows_from_one_start() {
-    // 1. With `restore.apps = false`, app-only spaces are dropped before
-    //    `fresh_space` so they don't take IDs or count as restored.
-    let env = Env::new();
-    env.write_config("[restore]\napps = false\n");
-    fs::create_dir_all(env.state()).unwrap();
     let saved = json!({ "version": 1, "instance": "before", "spaces": [
         { "id": "s1", "name": "Files", "windows": [
             { "tab": 1, "app": { "class": "Files", "entry": "files" } },
             { "tab": 2, "app": { "class": "Files", "entry": "files" } },
         ] },
     ] });
-    fs::write(env.state().join("session.json"), saved.to_string()).unwrap();
-    let out = env.ok(&["restore"]);
-    assert!(out.contains("Restored 0 spaces"), "{out}");
-    assert!(env.hypr.lock().unwrap().windows.is_empty());
-
-    // 2. With `restore.apps = true`, an app that reopens 2 windows on 1 start
-    //    (even without keeping SPACES_RESTORE) fills both identical places
-    //    without being launched a second time.
+    // An app that reopens 2 windows on 1 start (even without keeping
+    // SPACES_RESTORE) fills both identical places without being launched a
+    // second time.
     let env = Env::new();
     {
         let mut hypr = env.hypr.lock().unwrap();
@@ -6467,7 +6436,7 @@ fn events_reports_restoring_at_login_before_auto_restore_starts() {
     drop(stream);
     drop(watch);
 
-    // With `[restore] auto = false`, a waiting session does not hold `restoring`.
+    // With `[restore] enabled = false`, a waiting session does not hold `restoring`.
     let env_off = Env::new();
     let app_off = env_off.dir("app");
     let state_off = env_off.home().join(".local/state/omarchy-spaces");
@@ -6484,7 +6453,7 @@ fn events_reports_restoring_at_login_before_auto_restore_starts() {
         .to_string(),
     )
     .unwrap();
-    env_off.write_config("[restore]\nauto = false\n");
+    env_off.write_config("[restore]\nenabled = false\n");
 
     let watch_off = Watch::start(&env_off);
     let stream_off = Watch::run(env_off.command(&["events"]));

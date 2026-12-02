@@ -7,10 +7,7 @@ Spaces works without a config. To change something, make `~/.config/omarchy-spac
 # wrapper = ["space", "rex", "shell"] # a command your shell runs through in new terminals
 
 [restore]
-auto = true       # open your spaces again after you log out or restart; `space restore` always does
-agents = true     # with the agents' conversations that were in their terminals
-browsers = true   # with your browser's windows
-apps = true       # with other apps' windows (desktop entries; self-reported `restore` always runs)
+enabled = true    # open your spaces again after you log out or restart
 
 [sounds]
 enabled = false   # play a sound when an agent starts waiting for you, or finishes while you aren't looking

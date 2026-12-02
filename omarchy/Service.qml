@@ -134,7 +134,7 @@ Item {
   }
 
   // The spaces from before the last restart open again by themselves, unless
-  // `[restore]` sets `auto = false`. It does nothing when they already
+  // `[restore]` sets `enabled = false`. It does nothing when they already
   // have, as when only the shell restarts; detached, so restarting the shell
   // doesn't stop it halfway.
   Component.onCompleted: {

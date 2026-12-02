@@ -8,7 +8,6 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use crate::browser::{Browser, BrowserAdapter, ClassPattern};
-use crate::config::Config;
 use crate::desktop;
 use crate::folder::Folder;
 use crate::launch;
@@ -58,7 +57,7 @@ impl Launch {
 /// Why a saved window won't be launched at restore time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Skip {
-    TurnedOff,
+    NoUwsmApp,
     OpensItself(String),
     NoDesktopEntry(String),
     CwdGone(PathBuf),
@@ -68,7 +67,7 @@ pub(crate) enum Skip {
 impl fmt::Display for Skip {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Skip::TurnedOff => write!(f, "turned off"),
+            Skip::NoUwsmApp => write!(f, "uwsm-app isn't installed"),
             Skip::OpensItself(name) => write!(f, "{name} opens its last windows itself"),
             Skip::NoDesktopEntry(name) => write!(f, "no desktop entry for {name}"),
             Skip::CwdGone(dir) => write!(f, "working directory {} is gone", paths::tilde(dir)),
@@ -82,7 +81,6 @@ pub(crate) type OpensItself<'a> = Box<dyn Fn(&Browser) -> bool + 'a>;
 /// External facts planning inspects, passed in so `plan` is testable without
 /// fake files.
 pub(crate) struct PlanEnv<'a> {
-    pub config: &'a Config,
     pub entries: &'a desktop::Entries,
     pub browsers: &'a [&'static dyn BrowserAdapter],
     pub home: PathBuf,
@@ -93,9 +91,8 @@ pub(crate) struct PlanEnv<'a> {
 }
 
 impl<'a> PlanEnv<'a> {
-    pub(super) fn live(config: &'a Config, entries: &'a desktop::Entries) -> Self {
+    pub(super) fn live(entries: &'a desktop::Entries) -> Self {
         Self {
-            config,
             entries,
             browsers: crate::browser::ADAPTERS,
             home: paths::home(),
@@ -157,7 +154,7 @@ fn plan_terminal(terminal: &session::Terminal, env: &PlanEnv<'_>) -> Launch {
         && let Some(c) = terminal
             .conversation
             .as_ref()
-            .filter(|c| env.config.restore.agents && dir == c.folder)
+            .filter(|c| dir == c.folder)
             .filter(|c| c.command().is_some())
     {
         TerminalRun::ResumeAgent {
@@ -171,9 +168,6 @@ fn plan_terminal(terminal: &session::Terminal, env: &PlanEnv<'_>) -> Launch {
 }
 
 fn plan_browser(browser: &Browser, env: &PlanEnv<'_>) -> Result<Launch, Skip> {
-    if !env.config.restore.browsers {
-        return Err(Skip::TurnedOff);
-    }
     let Some(adapter) = env.browser_adapter(&browser.name) else {
         return Err(Skip::NoDesktopEntry(browser.name.clone()));
     };
@@ -191,8 +185,7 @@ fn plan_browser(browser: &Browser, env: &PlanEnv<'_>) -> Result<Launch, Skip> {
 }
 
 fn plan_app(app: &session::App, env: &PlanEnv<'_>) -> Result<Launch, Skip> {
-    // Order of precedence: reported `restore` first (not affected by
-    // `restore.apps = false`), else desktop entry.
+    // Order of precedence: reported `restore` first, else desktop entry.
     if let Some(restore) = app
         .restore
         .as_ref()
@@ -212,8 +205,8 @@ fn plan_app(app: &session::App, env: &PlanEnv<'_>) -> Result<Launch, Skip> {
             class: ClassPattern::exact(&app.class),
         });
     }
-    if !env.config.restore.apps || !env.has_uwsm_app {
-        return Err(Skip::TurnedOff);
+    if !env.has_uwsm_app {
+        return Err(Skip::NoUwsmApp);
     }
     let Some(id) = app.entry.as_deref().filter(|id| !id.is_empty()) else {
         return Err(Skip::NoDesktopEntry(app.class.clone()));
@@ -315,12 +308,10 @@ mod tests {
     use space_session::Restore;
 
     fn test_plan_env<'a>(
-        config: &'a Config,
         entries: &'a desktop::Entries,
         existing_dirs: &'a [&'a str],
     ) -> PlanEnv<'a> {
         PlanEnv {
-            config,
             entries,
             browsers: crate::browser::ADAPTERS,
             home: PathBuf::from("/home/u"),
@@ -334,7 +325,6 @@ mod tests {
     #[test]
     fn plans_all_window_kinds_and_skip_reasons() {
         let entries = test_entries();
-        let config = Config::default();
         let dirs = ["/home/u", "/work"];
 
         // Desktop-entry app.
@@ -349,7 +339,7 @@ mod tests {
             floating: None,
             fullscreen: 0,
         };
-        let env = test_plan_env(&config, &entries, &dirs);
+        let env = test_plan_env(&entries, &dirs);
         assert_eq!(
             plan(&app_win, &env),
             Ok(Launch::DesktopEntry {
@@ -372,12 +362,7 @@ mod tests {
             Err(Skip::NoDesktopEntry("hidden-app".into()))
         );
 
-        // `restore.apps = false` skips desktop-entry apps, NOT reported `restore`.
-        let mut no_apps = Config::default();
-        no_apps.restore.apps = false;
-        let env_no_apps = test_plan_env(&no_apps, &entries, &dirs);
-        assert_eq!(plan(&app_win, &env_no_apps), Err(Skip::TurnedOff));
-
+        // A reported `restore` comes before the desktop entry.
         let reported_win = session::Window {
             kind: session::WindowKind::App(session::App {
                 class: "org.pwmt.zathura".into(),
@@ -391,7 +376,7 @@ mod tests {
             ..app_win.clone()
         };
         assert_eq!(
-            plan(&reported_win, &env_no_apps),
+            plan(&reported_win, &env),
             Ok(Launch::App {
                 argv: vec!["/usr/local/bin/zathura-resume".into(), "/work/a.pdf".into()],
                 cwd: Some(PathBuf::from("/work")),
@@ -415,14 +400,14 @@ mod tests {
         assert_eq!(plan(&gone_cwd, &env), Err(Skip::CwdGone("/gone".into())));
 
         // Root skips reported app.
-        let mut env_root = test_plan_env(&config, &entries, &dirs);
+        let mut env_root = test_plan_env(&entries, &dirs);
         env_root.as_root = true;
         assert_eq!(plan(&reported_win, &env_root), Err(Skip::AsRoot));
 
         // Without `uwsm-app`, desktop-entry source is off.
-        let mut env_no_uwsm = test_plan_env(&config, &entries, &dirs);
+        let mut env_no_uwsm = test_plan_env(&entries, &dirs);
         env_no_uwsm.has_uwsm_app = false;
-        assert_eq!(plan(&app_win, &env_no_uwsm), Err(Skip::TurnedOff));
+        assert_eq!(plan(&app_win, &env_no_uwsm), Err(Skip::NoUwsmApp));
 
         // Browser: opens_itself skips, otherwise becomes Launch::App with argv.
         let browser_win = session::Window {
@@ -450,7 +435,7 @@ mod tests {
                 class: ClassPattern::exact("chromium"),
             })
         );
-        let mut env_self = test_plan_env(&config, &entries, &dirs);
+        let mut env_self = test_plan_env(&entries, &dirs);
         env_self.opens_itself = Some(Box::new(|_| true));
         assert_eq!(
             plan(&browser_win, &env_self),
@@ -460,10 +445,9 @@ mod tests {
 
     #[test]
     fn launch_command_renders_terminal_app_and_desktop_entry() {
-        let config = Config::default();
         let entries = test_entries();
         let dirs = ["/home/u", "/work"];
-        let env = test_plan_env(&config, &entries, &dirs);
+        let env = test_plan_env(&entries, &dirs);
 
         // Remote terminal restore uses exec and $HOME.
         let remote = session::Window {
@@ -526,7 +510,7 @@ mod tests {
         assert!(!cmd.contains("--in-shell"), "{cmd}");
 
         // Root terminal skips restore.
-        let mut env_root = test_plan_env(&config, &entries, &dirs);
+        let mut env_root = test_plan_env(&entries, &dirs);
         env_root.as_root = true;
         let launch = plan(&remote, &env_root).unwrap();
         let cmd = launch_command(&launch, "s1", "tok-root", true);
