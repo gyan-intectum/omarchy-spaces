@@ -48,16 +48,29 @@ The tabs sit past the sidebar's edge, and two keys on the `com.t4t5.spaces` entr
   "tabs": {
     "numerals": ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"],
     "labels": false,
-    "icons": true,
+    "widgets": [{ "id": "tab-icons", "type": "qml" }],
     "newTab": false
   }
 }
 ```
 
 - `numerals`: a list of strings to number tabs 1–10 with, or `false` for no numbers.
-- `labels`: `false` shows only the numbers, without the tabs' names.
-- `icons`: `true` shows the icons of the apps open in each tab, stacked, the last used on top: a terminal's is that of what runs in it when that has a desktop entry (`nvim`), or the mark Omarchy's agents panel shows for it when it's an agent (`claude`). With `labels: false` and `numerals: false` too, tabs show only their icons.
+- `labels`: `false` shows only the numbers (and any `widgets`), without the tabs' names.
+- `widgets`: widgets to show inside each tab, after its numeral and before its name, side by side, in order. Written as in `tabsWidget` below. With `numerals: false` and `labels: false` too, tabs show only their widgets (falling back to the tab number when empty).
 - `newTab`: `false` hides the `+`.
+
+### Writing a tab widget
+
+A widget in `tabs.widgets` is a QML item. Spaces sets these properties once it loads, if it has them, and again as they change, so bind to them rather than marking them `required`:
+
+- `tab`: the tab, `{ id, slot, label, named, status, apps, active }`, as in `spaces.tabs` below. `apps` are the apps open in it, each once, last used first, as `{ class, program }` (`program` is what runs in a terminal, `""` otherwise).
+- `settings`: the rest of its entry.
+- `foreground`, `accent` and `statusColors`: the bar's colours.
+- `maxWidth`: the room inside the tab.
+
+Make it as wide as it needs to be with `implicitWidth`. A widget with nothing to show sets `visible: false`, and takes no room. Widgets only show: clicks, right-clicks, double-clicks and drags go to the tab.
+
+[`examples/tab-icons`](../../examples/tab-icons) uses this to show each tab's open apps as icons (from your desktop icon theme, a folder of SVGs, or a Nerd Font glyph map).
 
 ### Another widget in place of the tabs
 
@@ -86,7 +99,7 @@ A widget for `tabsWidget` is an ordinary bar widget: Spaces sets `bar`, `moduleN
 - `version`: the version of this API, now `1`.
 - `space`: the space shown on this screen, `{ id, label, named, icon, folder, meta, status, terminals }`. `icon` is a glyph, emoji, image path, or `""`; `folder` is the space's folder path or `""`; `meta` is its metadata object (`space meta`); `status` is `""`, `"working"`, `"done"` or `"waiting"`; `terminals` is its terminal windows, each `{ address, tab, folder, program, label, title, status, statusChangedAt }`. A terminal's `title` is its window's title, and `statusChangedAt` when its `status` last changed, in milliseconds since 1970 (`0` with no status). Spaces counts that from when it started watching, so it starts over when the shell restarts.
 - `spaces`: every space in sidebar order, each `{ id, label, named, icon, folder, meta, status, active, windows, leftAt, terminals }`.
-- `tabs`: its tabs, each `{ id, slot, label, named, status, apps, active }`. `slot` is the tab's number; `status` is `""`, `"working"`, `"done"` or `"waiting"`; `apps` are the apps open in it, each once, the last used first, as `{ class, program }`: its window's class, and what runs in it for a terminal, `""` when there's none.
+- `tabs`: its tabs, each `{ id, slot, label, named, status, apps, active }`. `slot` is the tab's number; `status` is `""`, `"working"`, `"done"` or `"waiting"`; `apps` are the apps open in it, each once, last used first, as `{ class, program }` (`program` is what runs in a terminal, `""` when there's none).
 - `sidebarOpen`: whether the sidebar is expanded on this screen.
 - `renaming`, `renameText` and `renameSelected`: the id of the tab being renamed, the name typed so far, and whether all of it is selected (so the next keypress replaces it). Spaces takes the keys: Enter keeps the name, Escape drops it.
 - `goToSpace(id)`, `goToTab(target)` and `goToWindow(address)`: a tab by its id or its number, a window by its address.

@@ -125,19 +125,19 @@ function number(value) {
   return typeof value === "number" ? value : 0
 }
 
-// The files Omarchy's agents panel draws an agent's mark from, as URLs to
-// try in turn, by the agent's command (`claude`): on a light bar, the one
-// made for light surfaces first.
-export function agentMarks(program, omarchyPath, light) {
-  const name = String(program || "")
-  if (!/^[\w-]+$/.test(name)) return []
-  const base = String(omarchyPath || "/usr/share/omarchy").replace(/\/$/, "") + "/shell/plugins/agents/assets/" + name
-  return (light ? [base + "-light.svg", base + ".svg"] : [base + ".svg"]).map(fileUrl)
+// Turns a JS array or a Qt sequence (`QVariantList`, where `Array.isArray` is
+// false after crossing a QML `Repeater` `modelData`) into a plain JS array.
+function toArray(value) {
+  if (Array.isArray(value)) return value
+  if (!value || typeof value !== "object" || typeof value.length !== "number") return []
+  const out = []
+  for (let i = 0; i < value.length; i++) out.push(value[i])
+  return out
 }
 
 // A tab's apps: `{ class, program }`, "" for what isn't known.
 function apps(value) {
-  return (Array.isArray(value) ? value : [])
+  return toArray(value)
     .filter((app) => app && typeof app.class === "string")
     .map((app) => ({
       class: app.class,
@@ -584,12 +584,8 @@ export function ease(bezier, x) {
 // above it. Given the bar's colour (0 to 1 a channel), a light one takes a
 // lighter shade, which is enough to set it back.
 export function recessAlpha(r, g, b) {
-  return isLight(r, g, b) ? 0.07 : 0.3
-}
-
-// Whether a colour (0 to 1 a channel) is light.
-export function isLight(r, g, b) {
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5
+  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+  return luminance > 0.5 ? 0.07 : 0.3
 }
 
 // ---------------------------------------------------------------- slots
@@ -812,17 +808,39 @@ export function widgetWidths(widths, room, gap) {
   return widths.map((w) => Math.min(w, cap))
 }
 
-// The `tabs` slot as Spaces' `settings` set it: `{ shown, settings, widget,
-// misplaced }`. `shown` is whether Spaces' own tabs may show (`tabs !== false`),
-// `settings` are Spaces' own tabs' (`tabs`, when it's an object), and `widget`
-// is the entry in `tabsWidget`, or null. `tabsWidget` wins over `tabs: false`.
-// `misplaced` says `tabs` looks like a widget entry, which goes in `tabsWidget`.
-export function tabsSlot(settings) {
+// Total width of positive widget widths placed `gap` apart; zero widths take
+// no gap.
+export function sumWidths(widths, gap) {
+  let total = 0
+  let shown = 0
+  for (const w of toArray(widths)) {
+    if (w > 0) {
+      if (shown > 0) total += gap
+      total += w
+      shown++
+    }
+  }
+  return total
+}
+
+// The `tabs` slot as Spaces' `settings` set it: `{ shown, settings, tabWidgets,
+// widget, misplaced }`. `shown` is whether Spaces' own tabs may show
+// (`tabs !== false`), `settings` are Spaces' own tabs' (`tabs`, when it's an
+// object), `tabWidgets` are the bar widget entries in `tabs.widgets` (shown
+// inside each tab), and `widget` is the entry in `tabsWidget`, or null.
+// `tabsWidget` wins over `tabs: false`. Spaces' own id is left out of
+// `tabWidgets`, as it can't hold itself. `misplaced` says `tabs` looks like a
+// widget entry, which goes in `tabsWidget`.
+export function tabsSlot(settings, ownId) {
   const tabs = settings ? settings.tabs : undefined
-  const plain = !!tabs && typeof tabs === "object" && !Array.isArray(tabs)
+  const plain = isPlainObject(tabs)
+  const tabWidgets = (plain && Array.isArray(tabs.widgets) ? tabs.widgets : [])
+    .map(parseBarEntry)
+    .filter((entry) => entry && entry.id !== ownId)
   return {
     shown: tabs !== false,
     settings: plain ? tabs : {},
+    tabWidgets,
     widget: settings ? parseBarEntry(settings.tabsWidget) : null,
     misplaced: typeof tabs === "string" || (plain && ("id" in tabs || "source" in tabs || "type" in tabs)),
   }

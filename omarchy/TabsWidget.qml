@@ -36,7 +36,7 @@ BarWidget {
   // The space's corner rounds as Hyprland rounds windows.
   readonly property real cornerRadius: Style.cornerRadius
 
-  readonly property var tabsSlot: Spaces.tabsSlot(root.settings)
+  readonly property var tabsSlot: Spaces.tabsSlot(root.settings, root.moduleName)
   // Spaces' own tabs' settings, from `tabs`.
   readonly property var tabsSettings: root.tabsSlot.settings
   function checkTabsSlot() {
@@ -282,8 +282,9 @@ BarWidget {
         numerals: root.tabsSettings.numerals === false ? false
           : Array.isArray(root.tabsSettings.numerals) ? root.tabsSettings.numerals : null
         labels: root.tabsSettings.labels !== false
-        icons: root.tabsSettings.icons === true
         newTab: root.tabsSettings.newTab !== false
+        widgets: root.tabsSlot.tabWidgets
+        widgetRegistry: root.service ? root.service.barWidgetRegistry : null
         onGoToTab: function(target) { spacesApi.goToTab(target) }
         onNewTabRequested: root.run(["space", "tab", "new"])
         onTabMenuRequested: function(id, x, y) { root.openTabMenu(id, x, y) }

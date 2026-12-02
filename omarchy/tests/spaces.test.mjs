@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { agentMarks, isLight, cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -265,7 +265,7 @@ test("reads a bar widget entry", () => {
 })
 
 test("reads the tabs slot from its two keys", () => {
-  const own = { shown: true, settings: {}, widget: null, misplaced: false }
+  const own = { shown: true, settings: {}, tabWidgets: [], widget: null, misplaced: false }
   assert.deepEqual(tabsSlot(null), own)
   assert.deepEqual(tabsSlot({}), own)
   assert.deepEqual(tabsSlot({ tabs: null }), own, "null is unset")
@@ -273,6 +273,15 @@ test("reads the tabs slot from its two keys", () => {
   assert.deepEqual(tabsSlot({ tabs: false, tabsWidget: "io.github.someone.tabs" }),
     { ...own, shown: false, widget: { id: "io.github.someone.tabs", settings: {} } }, "tabsWidget wins over tabs: false")
   assert.deepEqual(tabsSlot({ tabs: { numerals: ["一"], labels: false } }), { ...own, settings: { numerals: ["一"], labels: false } })
+  assert.deepEqual(
+    tabsSlot({ tabs: { widgets: [{ id: "tab-icons", type: "qml", max: 3 }, "io.github.someone.badge", { source: "~/Icons.qml" }, "com.t4t5.spaces", { nothing: true }] } }, "com.t4t5.spaces").tabWidgets,
+    [
+      { id: "tab-icons", settings: { type: "qml", max: 3 } },
+      { id: "io.github.someone.badge", settings: {} },
+      { id: "", settings: { source: "~/Icons.qml" } },
+    ]
+  )
+  assert.deepEqual(tabsSlot({ tabs: { widgets: "tab-icons" } }).tabWidgets, [], "widgets is a list")
   assert.deepEqual(tabsSlot({ tabsWidget: "io.github.someone.tabs" }), { ...own, widget: { id: "io.github.someone.tabs", settings: {} } })
   assert.deepEqual(tabsSlot({ tabsWidget: { source: "~/Tabs.qml", compact: true } }),
     { ...own, widget: { id: "", settings: { source: "~/Tabs.qml", compact: true } } })
@@ -326,6 +335,14 @@ test("hands widgets in a slot a space and tabs of their own", () => {
   const tab = publicTab({ id: "s1:2", slot: 2, label: "claude", named: false, status: "working", windows: 1, apps: [{ class: "kitty" }], active: true, pid: 99 })
   assert.deepEqual(tab, { id: "s1:2", slot: 2, label: "claude", named: false, status: "working", apps: [{ class: "kitty", program: "" }], active: true })
   assert.deepEqual(publicTab({ id: "s1:1", status: "bogus" }), { id: "s1:1", slot: 0, label: "", named: false, status: "", apps: [], active: false })
+  // QML Repeater passes arrays as Qt sequence objects where Array.isArray is false.
+  const qtApps = { 0: { class: "kitty", program: "nvim" }, 1: { class: "firefox" }, length: 2 }
+  assert.deepEqual(publicTab({ id: "s1:3", apps: qtApps }).apps, [
+    { class: "kitty", program: "nvim" },
+    { class: "firefox", program: "" },
+  ])
+  assert.equal(sumWidths([16, 0, 20, 12], 4), 56)
+  assert.equal(sumWidths([0, 0], 4), 0)
 })
 
 test("reads the sidebar's settings, blocks and space widgets from barConfig", () => {
@@ -609,16 +626,4 @@ test("drags spaces, never home, only past the threshold", () => {
   assert.deepEqual([0, 1, 2].map((i) => dragShift(i, -1, 1, 30)), [0, 0, 0], "no drag")
   assert.deepEqual(moveRow(["h", "a", "b", "c"], 1, 3), ["h", "b", "c", "a"])
   assert.deepEqual(moveRow(["h", "a", "b", "c"], 3, 1), ["h", "c", "a", "b"])
-})
-
-test("finds the agents' marks in Omarchy's agents panel", () => {
-  const assets = "file:///opt/omarchy/shell/plugins/agents/assets/"
-  assert.deepEqual(agentMarks("claude", "/opt/omarchy/", false), [assets + "claude.svg"])
-  assert.deepEqual(agentMarks("codex", "/opt/omarchy", true), [assets + "codex-light.svg", assets + "codex.svg"])
-  assert.deepEqual(agentMarks("claude", "", false), ["file:///usr/share/omarchy/shell/plugins/agents/assets/claude.svg"])
-  assert.deepEqual(agentMarks("", "/opt/omarchy", false), [])
-  assert.deepEqual(agentMarks("../x", "/opt/omarchy", false), [])
-  assert.deepEqual(agentMarks("npm run dev", "/opt/omarchy", false), [])
-  assert.equal(isLight(1, 1, 1), true)
-  assert.equal(isLight(0.1, 0.1, 0.1), false)
 })

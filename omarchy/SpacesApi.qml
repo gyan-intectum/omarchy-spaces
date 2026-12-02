@@ -25,7 +25,7 @@ QtObject {
   // The space shown on this screen:
   // `{ id, label, named, icon, folder, meta, status, terminals }`
   // (Spaces.publicSpace), all spaces (Spaces.publicSpaceRow), and its tabs:
-  // `{ id, slot, label, named, status, active }` (Spaces.publicTab).
+  // `{ id, slot, label, named, status, apps, active }` (Spaces.publicTab).
   readonly property var space: Spaces.publicSpace(api.now, Spaces.monitorNamed(api.now, api.screenName).space)
   readonly property var spaces: api.now.spaces.map(Spaces.publicSpaceRow)
   readonly property var tabs: Spaces.monitorNamed(api.now, api.screenName).tabs.map(Spaces.publicTab)

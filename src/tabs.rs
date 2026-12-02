@@ -32,8 +32,8 @@ pub(crate) struct Tab {
     pub shown: bool,
 }
 
-/// An app open in a tab, as what tells its icon.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// An app open in a tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct App {
     /// Its window's class.
     pub class: String,
@@ -157,8 +157,9 @@ fn app_name(class: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::folder::Folder;
     use crate::layout::Rect;
-    use crate::live::{Screen, SpaceWindow};
+    use crate::live::{Screen, SpaceWindow, TerminalRow};
     use crate::terminal::Place;
 
     #[test]
@@ -208,6 +209,7 @@ mod tests {
             ("0x3", "kitty", 2),
             ("0x4", "obsidian", -1),
             ("0x5", "", 3),
+            ("0x6", "kitty", 4),
         ] {
             snapshot.space_windows.push(SpaceWindow {
                 address: address.into(),
@@ -227,13 +229,58 @@ mod tests {
                 focus,
             });
         }
-        let app = |class: &str| App {
-            class: class.into(),
-            program: None,
+        let row = Row {
+            id: "s1".into(),
+            label: "s1".into(),
+            named: false,
+            icon: None,
+            folder: None,
+            meta: BTreeMap::new(),
+            active: true,
+            windows: Some(6),
+            workspaces: Some(vec![1]),
+            last: 1,
+            left_at: 0,
+            status: None,
+            tabs: BTreeMap::new(),
+            terminals: vec![
+                TerminalRow {
+                    address: "0x3".into(),
+                    tab: Some(1),
+                    folder: Folder::here("/tmp"),
+                    program: Some("nvim".into()),
+                    label: "nvim".into(),
+                    title: String::new(),
+                    status: None,
+                    session: None,
+                },
+                TerminalRow {
+                    address: "0x6".into(),
+                    tab: Some(1),
+                    folder: Folder::here("/tmp"),
+                    program: Some("nvim".into()),
+                    label: "nvim".into(),
+                    title: String::new(),
+                    status: None,
+                    session: None,
+                },
+            ],
         };
-        let tab = tab("s1", 1, &snapshot, &Live::default(), None);
-        assert_eq!(tab.apps, [app("firefox"), app("kitty"), app("obsidian")]);
+        let app = |class: &str, program: Option<&str>| App {
+            class: class.into(),
+            program: program.map(str::to_string),
+        };
+        let tab = tab("s1", 1, &snapshot, &Live::default(), Some(&row));
+        assert_eq!(
+            tab.apps,
+            [
+                app("firefox", None),
+                app("kitty", Some("nvim")),
+                app("kitty", None),
+                app("obsidian", None),
+            ]
+        );
         assert_eq!(tab.label, "Firefox");
-        assert_eq!(tab.windows, 5);
+        assert_eq!(tab.windows, 6);
     }
 }

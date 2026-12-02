@@ -59,6 +59,7 @@ struct Tab {
     status: Option<Status>,
     windows: u32,
     /// The apps open in it, each once, last used first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     apps: Vec<App>,
     /// Whether its monitor shows it.
     active: bool,
