@@ -1,0 +1,557 @@
+//! Planning: how to reopen each saved window. `plan` turns a
+//! `session::Window` into a `Launch`, or a `Skip` reason, using `PlanEnv`, and
+//! `launch_command` is the one place a `Launch` becomes shell text.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+
+use crate::browser::{Browser, BrowserAdapter, ClassPattern};
+use crate::config::Config;
+use crate::desktop;
+use crate::folder::Folder;
+use crate::launch;
+use crate::paths;
+use crate::session;
+use crate::shell;
+use crate::terminal;
+
+/// What a restored terminal runs inside `space shell`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TerminalRun {
+    /// A plain interactive shell.
+    Plain,
+    /// Resume an agent conversation via `SPACES_RESUME`.
+    ResumeAgent { agent: String, id: String },
+    /// Replay a `restore` command via `SPACES_RUN`.
+    Command { argv: Vec<String>, in_shell: bool },
+}
+
+/// How to launch one saved window. Commands are `argv` here; they become shell
+/// text in one place (`launch_command`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Launch {
+    /// A terminal running `space shell` in `dir`. Carries its token.
+    Terminal { dir: PathBuf, run: TerminalRun },
+    /// `uwsm-app -- <argv...>`, in `cwd`.
+    App {
+        argv: Vec<String>,
+        cwd: Option<PathBuf>,
+        class: ClassPattern,
+    },
+    /// `uwsm-app -- <id>.desktop`.
+    DesktopEntry { id: String, class: ClassPattern },
+}
+
+impl Launch {
+    /// The class pattern for apps that run in a class lane, or `None` for
+    /// terminals (which start all at once).
+    pub(super) fn class(&self) -> Option<&ClassPattern> {
+        match self {
+            Launch::Terminal { .. } => None,
+            Launch::App { class, .. } | Launch::DesktopEntry { class, .. } => Some(class),
+        }
+    }
+}
+
+/// Why a saved window won't be launched at restore time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Skip {
+    TurnedOff,
+    OpensItself(String),
+    NoDesktopEntry(String),
+    CwdGone(PathBuf),
+    AsRoot,
+}
+
+impl fmt::Display for Skip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Skip::TurnedOff => write!(f, "turned off"),
+            Skip::OpensItself(name) => write!(f, "{name} opens its last windows itself"),
+            Skip::NoDesktopEntry(name) => write!(f, "no desktop entry for {name}"),
+            Skip::CwdGone(dir) => write!(f, "working directory {} is gone", paths::tilde(dir)),
+            Skip::AsRoot => write!(f, "won't replay reported command as root"),
+        }
+    }
+}
+
+pub(crate) type OpensItself<'a> = Box<dyn Fn(&Browser) -> bool + 'a>;
+
+/// External facts planning inspects, passed in so `plan` is testable without
+/// fake files.
+pub(crate) struct PlanEnv<'a> {
+    pub config: &'a Config,
+    pub entries: &'a desktop::Entries,
+    pub browsers: &'a [&'static dyn BrowserAdapter],
+    pub home: PathBuf,
+    pub dir_exists: Box<dyn Fn(&Path) -> bool + 'a>,
+    pub as_root: bool,
+    pub has_uwsm_app: bool,
+    pub opens_itself: Option<OpensItself<'a>>,
+}
+
+impl<'a> PlanEnv<'a> {
+    pub(super) fn live(config: &'a Config, entries: &'a desktop::Entries) -> Self {
+        Self {
+            config,
+            entries,
+            browsers: crate::browser::ADAPTERS,
+            home: paths::home(),
+            dir_exists: Box::new(Path::is_dir),
+            as_root: unsafe { libc::geteuid() == 0 },
+            has_uwsm_app: launch::on_path("uwsm-app"),
+            opens_itself: None,
+        }
+    }
+
+    fn browser_adapter(&self, name: &str) -> Option<&'static dyn BrowserAdapter> {
+        self.browsers
+            .iter()
+            .copied()
+            .find(|adapter| adapter.owns_browser(name))
+    }
+
+    fn browser_opens_itself(&self, adapter: &dyn BrowserAdapter, browser: &Browser) -> bool {
+        match &self.opens_itself {
+            Some(check) => check(browser),
+            None => adapter.opens_itself(browser),
+        }
+    }
+}
+
+/// Plans how to reopen a saved window, or why it is skipped.
+pub(crate) fn plan(window: &session::Window, env: &PlanEnv<'_>) -> Result<Launch, Skip> {
+    match &window.kind {
+        session::WindowKind::Terminal(terminal) => Ok(plan_terminal(terminal, env)),
+        session::WindowKind::Browser(browser) => plan_browser(browser, env),
+        session::WindowKind::App(app) => plan_app(app, env),
+    }
+}
+
+fn plan_terminal(terminal: &session::Terminal, env: &PlanEnv<'_>) -> Launch {
+    // Root never resumes commands, and one whose `cwd` is gone comes back
+    // without it.
+    let restore = terminal
+        .restore
+        .as_ref()
+        .filter(|_| !env.as_root)
+        .filter(|restore| restore.cwd.as_deref().is_none_or(|d| (env.dir_exists)(d)))
+        .filter(|restore| shell::encode_run(&restore.argv).is_ok());
+    let dir = match restore.and_then(|restore| restore.cwd.clone()) {
+        Some(cwd) => cwd,
+        None => terminal::launch_dir_with(
+            terminal.folder.as_ref().map(Folder::path),
+            restore.is_some_and(|restore| !restore.in_shell),
+            |p| (env.dir_exists)(p),
+            &env.home,
+        ),
+    };
+    let run = if let Some(restore) = restore {
+        TerminalRun::Command {
+            argv: restore.argv.clone(),
+            in_shell: restore.in_shell,
+        }
+    } else if !env.as_root
+        && let Some(c) = terminal
+            .conversation
+            .as_ref()
+            .filter(|c| env.config.restore.agents && dir == c.folder)
+            .filter(|c| c.command().is_some())
+    {
+        TerminalRun::ResumeAgent {
+            agent: c.agent.clone(),
+            id: c.id.clone(),
+        }
+    } else {
+        TerminalRun::Plain
+    };
+    Launch::Terminal { dir, run }
+}
+
+fn plan_browser(browser: &Browser, env: &PlanEnv<'_>) -> Result<Launch, Skip> {
+    if !env.config.restore.browsers {
+        return Err(Skip::TurnedOff);
+    }
+    let Some(adapter) = env.browser_adapter(&browser.name) else {
+        return Err(Skip::NoDesktopEntry(browser.name.clone()));
+    };
+    if env.browser_opens_itself(adapter, browser) {
+        return Err(Skip::OpensItself(browser.name.clone()));
+    }
+    let Some(argv) = adapter.browser_command(browser, env.entries) else {
+        return Err(Skip::NoDesktopEntry(browser.name.clone()));
+    };
+    Ok(Launch::App {
+        argv,
+        cwd: None,
+        class: adapter.class_pattern(browser),
+    })
+}
+
+fn plan_app(app: &session::App, env: &PlanEnv<'_>) -> Result<Launch, Skip> {
+    // Order of precedence: reported `restore` first (not affected by
+    // `restore.apps = false`), else desktop entry.
+    if let Some(restore) = app
+        .restore
+        .as_ref()
+        .filter(|r| r.argv.first().is_some_and(|p| !p.is_empty()))
+    {
+        if env.as_root {
+            return Err(Skip::AsRoot);
+        }
+        if let Some(cwd) = &restore.cwd
+            && !(env.dir_exists)(cwd)
+        {
+            return Err(Skip::CwdGone(cwd.clone()));
+        }
+        return Ok(Launch::App {
+            argv: restore.argv.clone(),
+            cwd: restore.cwd.clone(),
+            class: ClassPattern::exact(&app.class),
+        });
+    }
+    if !env.config.restore.apps || !env.has_uwsm_app {
+        return Err(Skip::TurnedOff);
+    }
+    let Some(id) = app.entry.as_deref().filter(|id| !id.is_empty()) else {
+        return Err(Skip::NoDesktopEntry(app.class.clone()));
+    };
+    if !env.entries.is_valid(id) {
+        return Err(Skip::NoDesktopEntry(id.to_string()));
+    }
+    Ok(Launch::DesktopEntry {
+        id: id.to_string(),
+        class: ClassPattern::exact(&app.class),
+    })
+}
+
+/// The name logged for a window in skip/timeout messages (never its command).
+pub(super) fn window_label(window: &session::Window) -> &str {
+    match &window.kind {
+        session::WindowKind::Terminal(_) => "terminal",
+        session::WindowKind::Browser(b) => {
+            if b.app && !b.class.is_empty() {
+                &b.class
+            } else {
+                &b.name
+            }
+        }
+        session::WindowKind::App(a) => a
+            .entry
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or((!a.class.is_empty()).then_some(a.class.as_str()))
+            .unwrap_or("app"),
+    }
+}
+
+/// Turns a planned `Launch` into the shell command string Hyprland's
+/// `exec_cmd` runs. This is the single place `argv` becomes shell text.
+pub(super) fn launch_command(
+    launch: &Launch,
+    space_id: &str,
+    token: &str,
+    has_uwsm_app: bool,
+) -> String {
+    match launch {
+        Launch::Terminal { dir, run } => {
+            let mut env = vec![
+                (shell::RESTORE, token),
+                (crate::context::SPACE_ID_ENV, space_id),
+            ];
+            match run {
+                TerminalRun::Plain => terminal::command_in(&launch::terminal(), dir, &env),
+                TerminalRun::ResumeAgent { agent, id } => {
+                    let resume = format!("{agent} {id}");
+                    env.push((shell::RESUME, &resume));
+                    terminal::command_in(&launch::terminal(), dir, &env)
+                }
+                TerminalRun::Command { argv, in_shell } => {
+                    let encoded = shell::encode_run(argv).expect("validated during planning");
+                    env.push((shell::RUN, &encoded));
+                    let cmd = if *in_shell {
+                        launch::resume_in_shell_terminal()
+                    } else {
+                        launch::exec_terminal()
+                    };
+                    terminal::command_in(&cmd, dir, &env)
+                }
+            }
+        }
+        Launch::App { argv, cwd, .. } => {
+            let launcher = if has_uwsm_app {
+                "exec setsid uwsm-app --"
+            } else {
+                "exec"
+            };
+            let quoted: Vec<String> = argv.iter().map(|a| terminal::shell_quote(a)).collect();
+            let export = format!("export {}={}", shell::RESTORE, terminal::shell_quote(token));
+            let run = format!("{launcher} {}", quoted.join(" "));
+            match cwd {
+                Some(cwd) => format!(
+                    "cd -- {} && {export} && {run}",
+                    terminal::shell_quote(&cwd.to_string_lossy())
+                ),
+                None => format!("{export} && {run}"),
+            }
+        }
+        Launch::DesktopEntry { id, .. } => {
+            let entry = format!("{id}.desktop");
+            let export = format!("export {}={}", shell::RESTORE, terminal::shell_quote(token));
+            format!(
+                "{export} && exec setsid uwsm-app -- {}",
+                terminal::shell_quote(&entry)
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restore::test_entries;
+    use space_session::Restore;
+
+    fn test_plan_env<'a>(
+        config: &'a Config,
+        entries: &'a desktop::Entries,
+        existing_dirs: &'a [&'a str],
+    ) -> PlanEnv<'a> {
+        PlanEnv {
+            config,
+            entries,
+            browsers: crate::browser::ADAPTERS,
+            home: PathBuf::from("/home/u"),
+            dir_exists: Box::new(move |p| p.to_str().is_some_and(|s| existing_dirs.contains(&s))),
+            as_root: false,
+            has_uwsm_app: true,
+            opens_itself: Some(Box::new(|_| false)),
+        }
+    }
+
+    #[test]
+    fn plans_all_window_kinds_and_skip_reasons() {
+        let entries = test_entries();
+        let config = Config::default();
+        let dirs = ["/home/u", "/work"];
+
+        // Desktop-entry app.
+        let app_win = session::Window {
+            tab: 1,
+            kind: session::WindowKind::App(session::App {
+                class: "Files".into(),
+                entry: Some("files".into()),
+                restore: None,
+            }),
+            address: String::new(),
+            floating: None,
+            fullscreen: 0,
+        };
+        let env = test_plan_env(&config, &entries, &dirs);
+        assert_eq!(
+            plan(&app_win, &env),
+            Ok(Launch::DesktopEntry {
+                id: "files".into(),
+                class: ClassPattern::exact("Files"),
+            })
+        );
+
+        // Hidden desktop entry skips.
+        let hidden_win = session::Window {
+            kind: session::WindowKind::App(session::App {
+                class: "Hidden".into(),
+                entry: Some("hidden-app".into()),
+                restore: None,
+            }),
+            ..app_win.clone()
+        };
+        assert_eq!(
+            plan(&hidden_win, &env),
+            Err(Skip::NoDesktopEntry("hidden-app".into()))
+        );
+
+        // `restore.apps = false` skips desktop-entry apps, NOT reported `restore`.
+        let mut no_apps = Config::default();
+        no_apps.restore.apps = false;
+        let env_no_apps = test_plan_env(&no_apps, &entries, &dirs);
+        assert_eq!(plan(&app_win, &env_no_apps), Err(Skip::TurnedOff));
+
+        let reported_win = session::Window {
+            kind: session::WindowKind::App(session::App {
+                class: "org.pwmt.zathura".into(),
+                entry: Some("org.pwmt.zathura".into()),
+                restore: Some(Restore {
+                    argv: vec!["/usr/local/bin/zathura-resume".into(), "/work/a.pdf".into()],
+                    in_shell: false,
+                    cwd: Some(PathBuf::from("/work")),
+                }),
+            }),
+            ..app_win.clone()
+        };
+        assert_eq!(
+            plan(&reported_win, &env_no_apps),
+            Ok(Launch::App {
+                argv: vec!["/usr/local/bin/zathura-resume".into(), "/work/a.pdf".into()],
+                cwd: Some(PathBuf::from("/work")),
+                class: ClassPattern::exact("org.pwmt.zathura"),
+            })
+        );
+
+        // Gone cwd skips reported app.
+        let gone_cwd = session::Window {
+            kind: session::WindowKind::App(session::App {
+                class: "org.pwmt.zathura".into(),
+                entry: None,
+                restore: Some(Restore {
+                    argv: vec!["/usr/local/bin/zathura-resume".into()],
+                    in_shell: false,
+                    cwd: Some(PathBuf::from("/gone")),
+                }),
+            }),
+            ..app_win.clone()
+        };
+        assert_eq!(plan(&gone_cwd, &env), Err(Skip::CwdGone("/gone".into())));
+
+        // Root skips reported app.
+        let mut env_root = test_plan_env(&config, &entries, &dirs);
+        env_root.as_root = true;
+        assert_eq!(plan(&reported_win, &env_root), Err(Skip::AsRoot));
+
+        // Without `uwsm-app`, desktop-entry source is off.
+        let mut env_no_uwsm = test_plan_env(&config, &entries, &dirs);
+        env_no_uwsm.has_uwsm_app = false;
+        assert_eq!(plan(&app_win, &env_no_uwsm), Err(Skip::TurnedOff));
+
+        // Browser: opens_itself skips, otherwise becomes Launch::App with argv.
+        let browser_win = session::Window {
+            kind: session::WindowKind::Browser(Browser {
+                name: "chromium".into(),
+                class: "chromium".into(),
+                profile: Some("Default".into()),
+                app: false,
+                urls: vec!["https://a/".into(), "https://b/".into()],
+                tab: 1,
+            }),
+            ..app_win
+        };
+        assert_eq!(
+            plan(&browser_win, &env),
+            Ok(Launch::App {
+                argv: vec![
+                    "/usr/bin/chromium".into(),
+                    "--profile-directory=Default".into(),
+                    "--new-window".into(),
+                    "https://b/".into(),
+                    "https://a/".into(),
+                ],
+                cwd: None,
+                class: ClassPattern::exact("chromium"),
+            })
+        );
+        let mut env_self = test_plan_env(&config, &entries, &dirs);
+        env_self.opens_itself = Some(Box::new(|_| true));
+        assert_eq!(
+            plan(&browser_win, &env_self),
+            Err(Skip::OpensItself("chromium".into()))
+        );
+    }
+
+    #[test]
+    fn launch_command_renders_terminal_app_and_desktop_entry() {
+        let config = Config::default();
+        let entries = test_entries();
+        let dirs = ["/home/u", "/work"];
+        let env = test_plan_env(&config, &entries, &dirs);
+
+        // Remote terminal restore uses exec and $HOME.
+        let remote = session::Window {
+            tab: 1,
+            kind: session::WindowKind::Terminal(session::Terminal {
+                folder: Some(Folder::here("/nonexistent-remote-host/srv/api")),
+                restore: Some(Restore::new(vec![
+                    "space-rex".into(),
+                    "attach".into(),
+                    "hal-1:pane-7".into(),
+                ])),
+                ..Default::default()
+            }),
+            address: String::new(),
+            floating: None,
+            fullscreen: 0,
+        };
+        let launch = plan(&remote, &env).unwrap();
+        let cmd = launch_command(&launch, "s1", "tok-1", true);
+        assert!(cmd.contains("cd -- '/home/u'"), "{cmd}");
+        assert!(cmd.contains("SPACES_RESTORE='tok-1'"), "{cmd}");
+        assert!(cmd.contains("SPACES_RUN="), "{cmd}");
+        assert!(cmd.contains("space-rex"), "{cmd}");
+        assert!(!cmd.contains("--in-shell"), "{cmd}");
+
+        // In-shell terminal restore uses `--in-shell --resume` and its cwd.
+        let in_shell = session::Window {
+            kind: session::WindowKind::Terminal(session::Terminal {
+                folder: Some(Folder::here("/")),
+                restore: Some(Restore {
+                    argv: vec!["lazygit".into()],
+                    in_shell: true,
+                    cwd: Some(PathBuf::from("/work")),
+                }),
+                ..Default::default()
+            }),
+            ..remote.clone()
+        };
+        let launch = plan(&in_shell, &env).unwrap();
+        let cmd = launch_command(&launch, "s1", "tok-in", true);
+        assert!(cmd.contains("cd -- '/work'"), "{cmd}");
+        assert!(cmd.contains(" shell --in-shell --resume"), "{cmd}");
+
+        // Gone cwd on terminal falls back to plain shell.
+        let gone_cwd = session::Window {
+            kind: session::WindowKind::Terminal(session::Terminal {
+                folder: Some(Folder::here("/work")),
+                restore: Some(Restore {
+                    argv: vec!["lazygit".into()],
+                    in_shell: true,
+                    cwd: Some(PathBuf::from("/gone")),
+                }),
+                ..Default::default()
+            }),
+            ..remote.clone()
+        };
+        let launch = plan(&gone_cwd, &env).unwrap();
+        let cmd = launch_command(&launch, "s1", "tok-gone", true);
+        assert!(!cmd.contains("SPACES_RUN="), "{cmd}");
+        assert!(!cmd.contains("--in-shell"), "{cmd}");
+
+        // Root terminal skips restore.
+        let mut env_root = test_plan_env(&config, &entries, &dirs);
+        env_root.as_root = true;
+        let launch = plan(&remote, &env_root).unwrap();
+        let cmd = launch_command(&launch, "s1", "tok-root", true);
+        assert!(!cmd.contains("SPACES_RUN="), "{cmd}");
+
+        // App launch quotes argv and cds into cwd.
+        let app_launch = Launch::App {
+            argv: vec!["/bin/zathura".into(), "/work/it's here.pdf".into()],
+            cwd: Some(PathBuf::from("/work")),
+            class: ClassPattern::exact("org.pwmt.zathura"),
+        };
+        let cmd = launch_command(&app_launch, "s1", "tok-a", true);
+        assert_eq!(
+            cmd,
+            "cd -- '/work' && export SPACES_RESTORE='tok-a' && exec setsid uwsm-app -- '/bin/zathura' '/work/it'\\''s here.pdf'"
+        );
+
+        // DesktopEntry launches by `<id>.desktop` via uwsm-app.
+        let de_launch = Launch::DesktopEntry {
+            id: "org.gnome.Nautilus".into(),
+            class: ClassPattern::exact("org.gnome.Nautilus"),
+        };
+        assert_eq!(
+            launch_command(&de_launch, "s1", "tok-d", true),
+            "export SPACES_RESTORE='tok-d' && exec setsid uwsm-app -- 'org.gnome.Nautilus.desktop'"
+        );
+    }
+}

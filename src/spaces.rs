@@ -8,7 +8,7 @@
 //! closed (`space close`), which removes its entry once its windows are gone.
 //!
 //! An id is a space's for good: no other is ever given it, and the space gets
-//! it back when it's restored (`restore.rs`). So what's still kept by an id,
+//! it back when it's restored (`restore/`). So what's still kept by an id,
 //! here, in `last` or in a script, is never taken for another space's.
 
 use std::collections::{BTreeMap, BTreeSet};
