@@ -1,14 +1,13 @@
 //! Browsers' windows, to open again after a restart. How each browser notes
-//! what its windows hold, and is told to open it, is its adapter's alone to
-//! know: a file here, named in `ADAPTERS`. Windows of a browser without one
-//! aren't opened again. Which of Hyprland's windows is which, the titles tell,
-//! and for windows that share one, the order they were opened in.
+//! what its windows hold, and is told to open it, is its `BrowserAdapter`'s
+//! alone to know: a file here, named in `ADAPTERS`. Windows of a browser
+//! without one aren't opened again. Which of Hyprland's windows is which, the
+//! titles tell, and for windows that share one, the order they were opened in.
 //!
 //! Closed one by one, as Omarchy does before a restart, a browser itself would
 //! only bring back the last.
 
-mod chromium;
-mod desktop;
+pub mod chromium;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -16,36 +15,83 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-const ADAPTERS: &[Adapter] = &[chromium::ADAPTER];
+use crate::desktop;
+
+pub static ADAPTERS: &[&dyn BrowserAdapter] = &[&chromium::CHROMIUM];
 
 /// How long a window must have gone without its browser noting it to be taken
 /// for incognito. It notes them every few seconds.
 const UNNOTED: Duration = Duration::from_secs(10);
 
-pub(super) struct Adapter {
-    /// Whether this adapter handles a saved browser with this `name`.
-    pub owns: fn(&str) -> bool,
+/// Matches a window's Hyprland class: either an exact class or a Hyprland
+/// regex (as Chromium web apps need, since their class follows the page they
+/// open on).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ClassPattern(String);
+
+impl ClassPattern {
+    /// Matches only the exact window class `class`.
+    pub fn exact(class: &str) -> Self {
+        Self(format!("^{}$", regex_escape(class)))
+    }
+
+    /// Matches any window class matching the Hyprland regex `pattern`.
+    pub fn regex(pattern: impl Into<String>) -> Self {
+        Self(pattern.into())
+    }
+
+    /// The Hyprland window-rule regex.
+    pub fn as_regex(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Escapes `text` for a regular expression so it matches only itself.
+pub fn regex_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\.^$|?*+()[]{}".contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+/// Extension trait for browsers whose session files Spaces reads (Chromium now;
+/// Firefox and Zen later).
+pub trait BrowserAdapter: Sync {
+    /// Whether this adapter handles a saved browser with this `name` (desktop
+    /// entry ID).
+    fn owns_browser(&self, name: &str) -> bool;
+    /// Whether this adapter owns a live window class (including incognito,
+    /// unnoted, or web-app windows, so capture skips them rather than falling
+    /// through to desktop entry).
+    fn owns_window_class(&self, class: &str) -> bool;
     /// The session files `pid` has open, if it belongs to this browser.
-    pub files: fn(u32) -> Vec<SessionFile>,
+    fn session_files(&self, pid: u32) -> Vec<SessionFile>;
     /// What one session file says the browser's windows hold.
-    pub read: fn(&SessionFile) -> Vec<Noted>,
+    fn read_session(&self, file: &SessionFile) -> Vec<Noted>;
     /// Separates window kinds that share a process (e.g. regular windows vs.
     /// web apps), so matching only pairs windows within the same group.
-    pub window_group: fn(&Window) -> u8,
+    fn window_group(&self, window: &Window) -> u8;
     /// The site name of a web-app window class, if this adapter knows it.
-    pub web_app_site: fn(&str) -> Option<&str>,
-    /// Hyprland window-rule class regex for restoring a saved window.
-    pub class_pattern: fn(&Browser) -> String,
-    /// Whether a Hyprland window class matches a saved window.
-    pub is_class: fn(&Browser, &str) -> bool,
-    /// The shell command that opens a saved window again.
-    pub command: fn(&Browser, &str) -> Option<String>,
+    fn web_app_site<'a>(&self, class: &'a str) -> Option<&'a str>;
+    /// Hyprland window-rule class pattern for restoring a saved window.
+    fn class_pattern(&self, browser: &Browser) -> ClassPattern;
+    /// The command `argv` that opens a saved window again, or `None` when
+    /// there's nothing to open or no program to open it with.
+    fn browser_command(
+        &self,
+        browser: &Browser,
+        entries: &desktop::Entries,
+    ) -> Option<Vec<String>>;
     /// Whether opening its windows again is left to the browser.
-    pub opens_itself: fn(&Browser) -> bool,
+    fn opens_itself(&self, browser: &Browser) -> bool;
 }
 
 /// A session file a browser process has open.
-pub(super) struct SessionFile {
+pub struct SessionFile {
     pub path: PathBuf,
     pub name: &'static str,
     pub profile: String,
@@ -74,46 +120,9 @@ pub struct Browser {
     pub tab: usize,
 }
 
-impl Browser {
-    fn adapter(&self) -> Option<&'static Adapter> {
-        ADAPTERS.iter().find(|adapter| (adapter.owns)(&self.name))
-    }
-
-    /// The class of its windows, for Hyprland's rules.
-    pub fn class_pattern(&self) -> String {
-        match self.adapter() {
-            Some(adapter) => (adapter.class_pattern)(self),
-            None if self.class.is_empty() => format!("^{}$", self.name),
-            None => format!("^{}$", self.class.replace('.', "\\.")),
-        }
-    }
-
-    /// Whether a window of this class can be it.
-    pub fn is_class(&self, class: &str) -> bool {
-        match self.adapter() {
-            Some(adapter) => (adapter.is_class)(self, class),
-            None if self.class.is_empty() => class == self.name,
-            None => class == self.class,
-        }
-    }
-
-    /// The command that opens it again, or `None` when there's nothing to
-    /// open, or nothing to open it with.
-    pub fn command(&self, launcher: &str) -> Option<String> {
-        let adapter = self.adapter()?;
-        (adapter.command)(self, launcher)
-    }
-
-    /// Whether opening it again is left to the browser.
-    pub fn opens_itself(&self) -> bool {
-        self.adapter()
-            .is_some_and(|adapter| (adapter.opens_itself)(self))
-    }
-}
-
 /// The site name of a web-app window's class, if any browser adapter knows it.
 pub fn web_app_site(class: &str) -> Option<&str> {
-    ADAPTERS.iter().find_map(|a| (a.web_app_site)(class))
+    ADAPTERS.iter().find_map(|a| a.web_app_site(class))
 }
 
 /// A window of Hyprland's.
@@ -130,31 +139,44 @@ pub struct Window {
 /// A window as its browser notes it while running: what to save, plus its
 /// runtime id and title for matching it to Hyprland's windows.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Noted {
+pub struct Noted {
     pub id: i32,
     pub browser: Browser,
     pub title: String,
 }
 
 /// What the browser windows hold, kept current.
-#[derive(Default)]
 pub struct Browsers {
+    adapters: &'static [&'static dyn BrowserAdapter],
     files: HashMap<PathBuf, (Option<SystemTime>, Vec<Noted>)>,
     by_address: HashMap<String, Browser>,
     /// Runtime window ids last matched to each Hyprland address.
     window_ids: HashMap<String, i32>,
     /// Windows a browser doesn't note though it notes all others, since when.
     unnoted: HashMap<String, Instant>,
+    /// Process IDs currently observed as belonging to a known browser adapter.
+    owned_pids: HashSet<u32>,
+}
+
+impl Default for Browsers {
+    fn default() -> Self {
+        Self::new(HashMap::new(), ADAPTERS)
+    }
 }
 
 impl Browsers {
-    /// Those known before this started, by address.
-    pub fn new(known: HashMap<String, Browser>) -> Self {
+    /// Those known before this started, by address, using `adapters`.
+    pub fn new(
+        known: HashMap<String, Browser>,
+        adapters: &'static [&'static dyn BrowserAdapter],
+    ) -> Self {
         Self {
+            adapters,
             files: HashMap::new(),
             by_address: known,
             window_ids: HashMap::new(),
             unnoted: HashMap::new(),
+            owned_pids: HashSet::new(),
         }
     }
 
@@ -162,9 +184,15 @@ impl Browsers {
         self.by_address.get(address)
     }
 
-    /// What they hold is none of ours.
-    pub fn forget(&mut self) {
-        *self = Self::default();
+    /// Whether a live window belongs to a known browser adapter (even if
+    /// incognito, unnoted, or on another data folder), so capture skips it
+    /// rather than falling through to desktop entry.
+    pub fn owns_window(&self, pid: u32, class: &str, entries: &desktop::Entries) -> bool {
+        self.owned_pids.contains(&pid)
+            || self.adapters.iter().any(|a| a.owns_window_class(class))
+            || entries
+                .of_class(class)
+                .is_some_and(|id| self.adapters.iter().any(|a| a.owns_browser(id)))
     }
 
     /// Reads what changed. A window that can't be told now, as while it
@@ -178,12 +206,14 @@ impl Browsers {
             .retain(|address, _| windows.iter().any(|w| w.address == *address));
         let pids: HashSet<u32> = windows.iter().map(|w| w.pid).collect();
         let mut open = HashSet::new();
+        let mut owned_pids = HashSet::new();
         for pid in pids {
-            for adapter in ADAPTERS {
-                let files = (adapter.files)(pid);
+            for &adapter in self.adapters {
+                let files = adapter.session_files(pid);
                 if files.is_empty() {
                     continue;
                 }
+                owned_pids.insert(pid);
                 let groups: BTreeSet<u8> = files.iter().map(|file| file.group).collect();
                 for group in groups {
                     let mut noted: Vec<Noted> = Vec::new();
@@ -193,7 +223,7 @@ impl Browsers {
                     }
                     let windows: Vec<&Window> = windows
                         .iter()
-                        .filter(|w| w.pid == pid && (adapter.window_group)(w) == group)
+                        .filter(|w| w.pid == pid && adapter.window_group(w) == group)
                         .collect();
                     let incognito: HashSet<String> = self
                         .unnoted
@@ -221,15 +251,16 @@ impl Browsers {
             }
         }
         self.files.retain(|path, _| open.contains(path));
+        self.owned_pids = owned_pids;
     }
 
-    fn read(&mut self, adapter: &Adapter, file: &SessionFile) -> &[Noted] {
+    fn read(&mut self, adapter: &dyn BrowserAdapter, file: &SessionFile) -> &[Noted] {
         let at = std::fs::metadata(&file.path)
             .and_then(|m| m.modified())
             .ok();
         let entry = self.files.entry(file.path.clone()).or_default();
         if entry.0 != at || at.is_none() {
-            *entry = (at, (adapter.read)(file));
+            *entry = (at, adapter.read_session(file));
         }
         &entry.1
     }
@@ -330,6 +361,15 @@ mod tests {
     }
 
     #[test]
+    fn escapes_class_regexes() {
+        assert_eq!(
+            ClassPattern::exact("md.obsidian.Obsidian").as_regex(),
+            "^md\\.obsidian\\.Obsidian$"
+        );
+        assert_eq!(ClassPattern::exact("a+b(c)").as_regex(), "^a\\+b\\(c\\)$");
+    }
+
+    #[test]
     fn tells_windows_by_title_then_by_before_then_by_order() {
         let window = |address: &str, title: &str, opened| Window {
             address: address.into(),
@@ -403,20 +443,24 @@ mod tests {
     }
 
     #[test]
-    fn opens_where_windows_of_its_class_do() {
+    fn chromium_class_patterns() {
         let mut b = browser(&["https://x/"], 0);
-        assert_eq!(b.class_pattern(), "^chromium$");
-        assert!(b.is_class("chromium") && !b.is_class("google-chrome"));
+        assert_eq!(chromium::CHROMIUM.class_pattern(&b).as_regex(), "^chromium$");
         b.class = "google-chrome".into();
-        assert_eq!(b.class_pattern(), "^google-chrome$");
-        assert!(b.is_class("google-chrome") && !b.is_class("chromium"));
-        assert!(!b.is_class("chrome-x.com__-Default"));
+        assert_eq!(
+            chromium::CHROMIUM.class_pattern(&b).as_regex(),
+            "^google-chrome$"
+        );
         b.app = true;
         b.class = "brave-x.com__-Default".into();
-        assert_eq!(b.class_pattern(), "^brave-(.+__.*|[a-p]{32})-.+$");
-        assert!(b.is_class("brave-y.com__z-Default"));
-        assert!(!b.is_class("chrome-y.com__z-Default") && !b.is_class("brave-browser"));
+        assert_eq!(
+            chromium::CHROMIUM.class_pattern(&b).as_regex(),
+            "^brave-(.+__.*|[a-p]{32})-.+$"
+        );
         b.class = String::new();
-        assert!(b.is_class("chrome-y.com__z-Default"));
+        assert_eq!(
+            chromium::CHROMIUM.class_pattern(&b).as_regex(),
+            "^chrome-.+$"
+        );
     }
 }

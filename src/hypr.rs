@@ -229,6 +229,12 @@ impl Hypr {
         read().context("unexpected reply from Hyprland to a batch")
     }
 
+    /// A word from Hyprland's config, as `general:layout` is.
+    pub fn option_word(&self, name: &str) -> Option<String> {
+        let option: serde_json::Value = self.query(&format!("getoption {name}")).ok()?;
+        Some(option.get("str")?.as_str()?.to_string())
+    }
+
     /// A number from Hyprland's config, `None` when it has none by that name.
     pub fn option(&self, name: &str) -> Option<i32> {
         let option: serde_json::Value = self.query(&format!("getoption {name}")).ok()?;
@@ -423,20 +429,62 @@ pub fn exec_animated_on(command: &str, workspace: &str) -> String {
     )
 }
 
-/// Has windows of a class open on `workspace`, as `name:s1:1 silent`, until
-/// `enabled` is false.
-pub fn open_class_on(class: &str, workspace: &str, enabled: bool) -> String {
-    format!(
-        "hl.window_rule({{ name = \"omarchy-spaces-restore\", match = {{ class = {} }}, \
-         workspace = {}, enabled = {enabled} }})",
+/// Has windows of a class open on `workspace`, as `special:omarchy-spaces-1 silent`,
+/// until `enabled` is false, without taking focus, even when they ask for it.
+/// Rules with different names can be on at once, and are tracked in Hyprland's
+/// Lua state so `disable_rules_with_prefix` can clear leftovers if restore is
+/// killed mid-run.
+pub fn open_class_on(name: &str, class: &str, workspace: &str, enabled: bool) -> String {
+    let name_q = lua_string(name);
+    let rule = format!(
+        "hl.window_rule({{ name = {name_q}, match = {{ class = {} }}, \
+         workspace = {}, no_initial_focus = true, focus_on_activate = false, enabled = {enabled} }})",
         lua_string(class),
         lua_string(workspace)
+    );
+    if enabled {
+        format!(
+            "_G.__omarchy_spaces_restore_rules = _G.__omarchy_spaces_restore_rules or {{}}\n\
+             _G.__omarchy_spaces_restore_rules[{name_q}] = {rule}"
+        )
+    } else {
+        format!(
+            "if _G.__omarchy_spaces_restore_rules then _G.__omarchy_spaces_restore_rules[{name_q}] = nil end\n\
+             {rule}"
+        )
+    }
+}
+
+/// Disables any leftover runtime window rules whose name starts with `prefix`
+/// (left behind if `space restore` was killed before dropping its rules).
+pub fn disable_rules_with_prefix(prefix: &str) -> String {
+    format!(
+        "local rules = _G.__omarchy_spaces_restore_rules\n\
+         if rules then\n\
+         for name, rule in pairs(rules) do\n\
+         if type(name) == \"string\" and name:sub(1, {}) == {} then\n\
+         pcall(function() rule:set_enabled(false) end)\n\
+         rules[name] = nil\n\
+         end\n\
+         end\n\
+         end",
+        prefix.len(),
+        lua_string(prefix)
     )
 }
 
 /// Run a shell command.
 pub fn exec(command: &str) -> String {
     format!("hl.dsp.exec_cmd({})", lua_string(command))
+}
+
+/// Has a window drawn whole at once wherever it goes, as `exec_on` does,
+/// until `animate_again`.
+pub fn stop_animating(address: &str) -> String {
+    format!(
+        "hl.dsp.window.set_prop({{ prop = \"no_anim\", value = \"true\", window = {} }})",
+        lua_string(&format!("address:{address}"))
+    )
 }
 
 /// Lets a window placed by `exec_on` animate again, as others do. A value
@@ -515,9 +563,32 @@ mod tests {
             r#"hl.dsp.exec_cmd("kitty", { workspace = "name:s1:1 silent" })"#
         );
         assert_eq!(
+            stop_animating("0x55a4"),
+            r#"hl.dsp.window.set_prop({ prop = "no_anim", value = "true", window = "address:0x55a4" })"#
+        );
+        assert_eq!(
             animate_again("0x55a4"),
             r#"hl.dsp.window.set_prop({ prop = "no_anim", value = "false", window = "address:0x55a4" })"#
         );
+        let rule_on = open_class_on(
+            "omarchy-spaces-restore-1",
+            "^Files$",
+            "special:omarchy-spaces-1 silent",
+            true,
+        );
+        assert!(rule_on.contains("_G.__omarchy_spaces_restore_rules[\"omarchy-spaces-restore-1\"]"));
+        assert!(rule_on.contains("enabled = true"));
+        let rule_off = open_class_on(
+            "omarchy-spaces-restore-1",
+            "^Files$",
+            "special:omarchy-spaces-1 silent",
+            false,
+        );
+        assert!(rule_off.contains("= nil"));
+        assert!(rule_off.contains("enabled = false"));
+        let clear = disable_rules_with_prefix("omarchy-spaces-restore-");
+        assert!(clear.contains("name:sub(1, 23) == \"omarchy-spaces-restore-\""));
+        assert!(clear.contains("rule:set_enabled(false)"));
         assert_eq!(
             close_window("0x55a4"),
             r#"hl.dsp.window.close({ window = "address:0x55a4" })"#

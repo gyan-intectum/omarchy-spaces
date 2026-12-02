@@ -6,30 +6,62 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::{Adapter, Browser, Noted, SessionFile, desktop};
+use super::{Browser, BrowserAdapter, ClassPattern, Noted, SessionFile, Window};
+use crate::desktop;
 use crate::paths;
-use crate::terminal::shell_quote;
 
 const REGULAR: u8 = 0;
 const WEB_APP: u8 = 1;
 
-pub(super) const ADAPTER: Adapter = Adapter {
-    owns: |name| data_dir(name).is_some(),
-    files: session_files,
-    read,
-    window_group: |window| {
+pub static CHROMIUM: Chromium = Chromium;
+
+pub struct Chromium;
+
+impl BrowserAdapter for Chromium {
+    fn owns_browser(&self, name: &str) -> bool {
+        data_dir(name).is_some()
+    }
+
+    fn owns_window_class(&self, class: &str) -> bool {
+        self.owns_browser(&class.to_lowercase()) || web_app(class).is_some()
+    }
+
+    fn session_files(&self, pid: u32) -> Vec<SessionFile> {
+        session_files(pid)
+    }
+
+    fn read_session(&self, file: &SessionFile) -> Vec<Noted> {
+        read(file)
+    }
+
+    fn window_group(&self, window: &Window) -> u8 {
         if web_app(&window.class).is_some() {
             WEB_APP
         } else {
             REGULAR
         }
-    },
-    web_app_site: |class| web_app(class).map(|(_, site)| site),
-    class_pattern,
-    is_class,
-    command,
-    opens_itself: opens_them_itself,
-};
+    }
+
+    fn web_app_site<'a>(&self, class: &'a str) -> Option<&'a str> {
+        web_app(class).map(|(_, site)| site)
+    }
+
+    fn class_pattern(&self, browser: &Browser) -> ClassPattern {
+        class_pattern(browser)
+    }
+
+    fn browser_command(
+        &self,
+        browser: &Browser,
+        entries: &desktop::Entries,
+    ) -> Option<Vec<String>> {
+        command(browser, entries)
+    }
+
+    fn opens_itself(&self, browser: &Browser) -> bool {
+        opens_them_itself(browser)
+    }
+}
 
 /// The ones Omarchy offers (`omarchy default browser`): their desktop entry,
 /// which starts them, and where they have their profiles. Nothing says which
@@ -62,23 +94,12 @@ fn web_app(class: &str) -> Option<(&str, &str)> {
 
 /// The class of its windows, for Hyprland's rules. A web app's is after
 /// the page it's opened on, which may be another by now.
-fn class_pattern(browser: &Browser) -> String {
+fn class_pattern(browser: &Browser) -> ClassPattern {
     match web_app(&browser.class) {
-        Some((family, _)) => format!("^{family}-(.+__.*|[a-p]{{32}})-.+$"),
-        None if browser.app => "^chrome-.+$".into(),
-        None if browser.class.is_empty() => format!("^{}$", browser.name),
-        None => format!("^{}$", browser.class.replace('.', "\\.")),
-    }
-}
-
-/// Whether a window of this class can be it.
-fn is_class(browser: &Browser, class: &str) -> bool {
-    match (web_app(&browser.class), web_app(class)) {
-        (Some((family, _)), Some((other, _))) => family == other,
-        (None, Some(_)) => browser.app,
-        (Some(_), None) => false,
-        (None, None) if browser.class.is_empty() => !browser.app && class == browser.name,
-        (None, None) => class == browser.class,
+        Some((family, _)) => ClassPattern::regex(format!("^{family}-(.+__.*|[a-p]{{32}})-.+$")),
+        None if browser.app => ClassPattern::regex("^chrome-.+$"),
+        None if browser.class.is_empty() => ClassPattern::exact(&browser.name),
+        None => ClassPattern::exact(&browser.class),
     }
 }
 
@@ -153,17 +174,19 @@ fn opens_them_itself(browser: &Browser) -> bool {
         .is_some_and(|data| restores_itself(&data, profile) && !is_running(&data))
 }
 
-/// The command that opens it again, or `None` when there's nothing to open,
-/// or nothing to open it with. The tab that shows goes first: that's the one
-/// it then shows.
-fn command(browser: &Browser, launcher: &str) -> Option<String> {
+/// The command `argv` that opens it again, or `None` when there's nothing to
+/// open, or nothing to open it with. The tab that shows goes first: that's the
+/// one it then shows.
+fn command(browser: &Browser, entries: &desktop::Entries) -> Option<Vec<String>> {
     // Only one of these: a saved session can't have another program run.
     data_dir(&browser.name)?;
-    let program = shell_quote(&desktop::program(&browser.name)?);
-    Some(format!("{launcher} {program} {}", arguments(browser)?))
+    let program = entries.program(&browser.name)?;
+    let mut argv = vec![program];
+    argv.extend(arguments(browser)?);
+    Some(argv)
 }
 
-fn arguments(browser: &Browser) -> Option<String> {
+fn arguments(browser: &Browser) -> Option<Vec<String>> {
     let mut urls: Vec<&String> = browser.urls.iter().filter(|url| is_url(url)).collect();
     let shown = browser.urls.get(browser.tab);
     if let Some(i) = urls.iter().position(|url| Some(*url) == shown) {
@@ -181,8 +204,7 @@ fn arguments(browser: &Browser) -> Option<String> {
         args.push("--new-window".into());
         args.extend(urls.into_iter().cloned());
     }
-    let args: Vec<String> = args.iter().map(|arg| shell_quote(arg)).collect();
-    Some(args.join(" "))
+    Some(args)
 }
 
 /// Whether it's a page, and can't be taken for an option.
@@ -483,16 +505,42 @@ mod tests {
         let mut b = browser(&["https://a/?x='1'", "--gpu-launcher=sh", "https://b/"], 2);
         assert_eq!(
             arguments(&b).unwrap(),
-            r"'--profile-directory=Default' '--new-window' 'https://b/' 'https://a/?x='\''1'\'''"
+            [
+                "--profile-directory=Default",
+                "--new-window",
+                "https://b/",
+                "https://a/?x='1'",
+            ]
         );
         b.app = true;
         assert_eq!(
             arguments(&b).unwrap(),
-            "'--profile-directory=Default' '--app=https://b/'"
+            ["--profile-directory=Default", "--app=https://b/"]
         );
         assert_eq!(arguments(&browser(&["javascript:x"], 0)), None);
+        let entries = desktop::Entries::from_entries([
+            desktop::Entry {
+                id: "chromium".into(),
+                exec: Some("/usr/bin/chromium %U".into()),
+                ..Default::default()
+            },
+            desktop::Entry {
+                id: "sh".into(),
+                exec: Some("/bin/sh".into()),
+                ..Default::default()
+            },
+        ]);
         b.name = "sh".into();
-        assert_eq!(command(&b, "exec"), None, "not a browser");
+        assert_eq!(command(&b, &entries), None, "not a browser");
+        b.name = "chromium".into();
+        assert_eq!(
+            command(&b, &entries).unwrap(),
+            [
+                "/usr/bin/chromium",
+                "--profile-directory=Default",
+                "--app=https://b/",
+            ]
+        );
     }
 
     #[test]

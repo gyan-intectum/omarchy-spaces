@@ -44,8 +44,9 @@ struct Hyprland {
     dispatched: Vec<String>,
     /// Every script received.
     evaluated: Vec<String>,
-    /// The class of windows a rule has open somewhere, and where.
-    browser_on: Option<(String, String)>,
+    /// The class of windows each rule on has open somewhere, and where, by
+    /// the rule's name.
+    classes_on: std::collections::HashMap<String, (String, String)>,
     /// Windows run by another window's process, by that one's address.
     shared: std::collections::HashMap<u32, u32>,
     /// Explicit PID overrides for windows, by address (used to test real `/proc` ancestry).
@@ -54,6 +55,15 @@ struct Hyprland {
     classes: std::collections::HashMap<u32, String>,
     /// The titles of windows, by address.
     titles: std::collections::HashMap<u32, String>,
+    /// Windows that float.
+    floating: std::collections::HashSet<u32>,
+    /// Extra program substrings -> class for reported-restore apps in tests.
+    custom_apps: std::collections::HashMap<String, String>,
+    /// How many windows a single launch of `class` opens (default 1).
+    windows_per_start: std::collections::HashMap<String, usize>,
+    /// Classes whose spawned windows don't inherit `SPACES_RESTORE` (simulating
+    /// handoff to an already-running single-instance process).
+    drops_token: std::collections::HashSet<String>,
     /// Whether it says how windows are laid out, as 0.56 does.
     layouts: bool,
     /// Whether it answers with something unreadable.
@@ -92,6 +102,13 @@ const STUBS: &[(&str, &str)] = &[
 /// program it runs.
 const BROWSERS: &[(&str, &str)] = &[("chromium", "chromium"), ("google-chrome", "chrome-stub")];
 
+/// Other apps: their desktop entry, their windows' class, and the program it
+/// runs.
+const APPS: &[(&str, &str, &str)] = &[
+    ("files", "Files", "files-stub"),
+    ("org.pwmt.zathura", "org.pwmt.zathura", "zathura-stub"),
+];
+
 /// A PATH on which those come first.
 fn safe_path(home: &Path) -> String {
     let stubs = home.join("stubs");
@@ -120,6 +137,14 @@ fn write_stubs(home: &Path) {
     for (name, program) in BROWSERS {
         let entry = format!("[Desktop Entry]\nExec={program} %U\n");
         fs::write(entries.join(format!("{name}.desktop")), entry).unwrap();
+    }
+    for (name, class, program) in APPS {
+        let entry =
+            format!("[Desktop Entry]\nExec={program} --new-window %U\nStartupWMClass={class}\n");
+        fs::write(entries.join(format!("{name}.desktop")), entry).unwrap();
+        let stub = stubs.join(program);
+        fs::write(&stub, "#!/bin/sh\npwd >> \"$HOME/launched-for-real\"\n").unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
     }
     for (name, script) in STUBS {
         let stub = stubs.join(name);
@@ -231,6 +256,9 @@ impl Hyprland {
                 let active = self.active.clone();
                 self.workspace_json(&active).to_string()
             }
+            "j/getoption general:layout" if self.layouts => {
+                json!({ "option": "general:layout", "str": "dwindle" }).to_string()
+            }
             "j/workspaces" => {
                 let names: Vec<String> = self.workspaces.iter().map(|(_, n)| n.clone()).collect();
                 Value::Array(names.iter().map(|n| self.workspace_json(n)).collect()).to_string()
@@ -262,7 +290,7 @@ impl Hyprland {
                                 .get(&address)
                                 .copied()
                                 .unwrap_or_else(|| 1000 + self.shared.get(&address).unwrap_or(&address));
-                            json!({ "address": format!("0x{address:x}"), "class": class, "title": title, "stableId": format!("{address:x}"), "pid": pid, "workspace": { "id": id, "name": ws } })
+                            json!({ "address": format!("0x{address:x}"), "class": class, "title": title, "floating": self.floating.contains(&address), "stableId": format!("{address:x}"), "pid": pid, "workspace": { "id": id, "name": ws } })
                         })
                         .collect(),
                 )
@@ -285,14 +313,25 @@ impl Hyprland {
                 }
                 None => match request.strip_prefix("eval ") {
                     Some(script) => {
-                        if script.contains("omarchy-spaces-restore") {
+                        if script.contains("hl.window_rule(")
+                            && script.contains("omarchy-spaces-restore-")
+                        {
                             let on = script.split("workspace = \"").nth(1).unwrap();
                             let on = on.split(" silent").next().unwrap();
                             let on = on.strip_prefix("name:").unwrap_or(on).to_string();
                             let class = script.split("class = \"").nth(1).unwrap();
                             let class = class.split('"').next().unwrap().to_string();
-                            self.browser_on =
-                                script.contains("enabled = true").then_some((class, on));
+                            let name = script.split("name = \"").nth(1).unwrap();
+                            let name = name.split('"').next().unwrap().to_string();
+                            match script.contains("enabled = true") {
+                                true => drop(self.classes_on.insert(name, (class, on))),
+                                false => drop(self.classes_on.remove(&name)),
+                            }
+                        } else if script.contains("__omarchy_spaces_restore_rules")
+                            && script.contains("set_enabled(false)")
+                        {
+                            self.classes_on
+                                .retain(|name, _| !name.starts_with("omarchy-spaces-restore-"));
                         } else if script.contains("spaces.internal.show(") {
                             let name = script.split("spaces.internal.show(\"").nth(1).unwrap();
                             let name = name.split('"').next().unwrap();
@@ -301,7 +340,8 @@ impl Hyprland {
                             self.tidy();
                         } else {
                             // Windows moved and workspaces renamed or gone
-                            // to by a script, one to a line.
+                            // to by a script, one to a line, and windows moved
+                            // by a tab's layout script.
                             let mut reply = String::from("ok");
                             for line in script.lines() {
                                 let trimmed = line.trim();
@@ -314,6 +354,11 @@ impl Hyprland {
                                         || l.starts_with("hl.dsp.workspace.rename(")
                                         || l.starts_with("hl.dsp.focus({ workspace")
                                         || l.starts_with("o.workspaces.focus(")
+                                });
+                                let moved = moved.or_else(|| {
+                                    inner
+                                        .strip_prefix("go(")
+                                        .filter(|l| l.starts_with("hl.dsp.window.move({ workspace"))
                                 });
                                 if let Some(moved) = moved {
                                     let moved = moved.strip_suffix(')').unwrap_or(moved);
@@ -333,6 +378,24 @@ impl Hyprland {
                 },
             },
         }
+    }
+
+    /// Notes the token `space restore` gave the process of the window at
+    /// `address`, from the command that started it, where `terminal::given`
+    /// reads it in tests.
+    fn note_given(&self, address: u32, command: &str) {
+        let Some(token) = command.split("SPACES_RESTORE='").nth(1) else {
+            return;
+        };
+        let token = token.split('\'').next().unwrap();
+        let pid = self.pids.get(&address).copied().unwrap_or(1000 + address);
+        let dir = self.home.parent().unwrap().join("environs");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(pid.to_string()),
+            format!("SPACES_RESTORE={token}\n"),
+        )
+        .unwrap();
     }
 
     fn dispatch(&mut self, expression: &str) -> String {
@@ -359,24 +422,48 @@ impl Hyprland {
 
         let browser = BROWSERS
             .iter()
-            .find(|(_, program)| expression.contains(&format!("'{program}' '--profile")));
+            .find(|(_, program)| expression.contains(&format!("'{program}' '--profile")))
+            .map(|(class, _)| class.to_string());
+        let desktop_app = APPS
+            .iter()
+            .find(|(id, _, _)| expression.contains(&format!("'{id}.desktop'")))
+            .map(|(_, class, _)| class.to_string());
+        let custom_app = self
+            .custom_apps
+            .iter()
+            .find(|(prog, _)| expression.contains(&format!("'{prog}'")))
+            .map(|(_, class)| class.clone());
         if expression.starts_with("hl.dsp.exec_cmd(")
-            && let Some((class, _)) = browser
+            && let Some(class) = browser.or(desktop_app).or(custom_app)
         {
-            self.next_address += 1;
-            let address = self.next_address;
-            self.classes.insert(address, class.to_string());
-            let rule = self.browser_on.clone();
-            let on = rule
-                .filter(|(of, _)| *of == format!("^{class}$"))
-                .map_or(self.active.clone(), |(_, on)| on);
-            self.starting.push((Instant::now(), on.clone(), address));
+            let escaped = class.replace('.', "\\.");
+            let on = self
+                .classes_on
+                .values()
+                .find(|(of, _)| *of == format!("^{escaped}$"))
+                .map_or(self.active.clone(), |(_, on)| on.clone());
+            let count = self.windows_per_start.get(&class).copied().unwrap_or(1);
+            let keep_token = !self.drops_token.contains(&class);
+            let mut opened = Vec::new();
+            for _ in 0..count {
+                self.next_address += 1;
+                let address = self.next_address;
+                self.classes.insert(address, class.clone());
+                if keep_token {
+                    self.note_given(address, expression);
+                }
+                self.starting.push((Instant::now(), on.clone(), address));
+                opened.push(address);
+            }
             self.show_started();
             let listeners = Arc::clone(&self.listeners);
             thread::spawn(move || {
                 thread::sleep(Duration::from_millis(50));
-                for stream in listeners.lock().unwrap().iter_mut() {
-                    let _ = writeln!(stream, "openwindow>>{address:x},{on},{class},New Tab");
+                for address in opened {
+                    for stream in listeners.lock().unwrap().iter_mut() {
+                        let _ = writeln!(stream, "openwindow>>{address:x},{on},{class},New Tab");
+                    }
+                    thread::sleep(Duration::from_millis(20));
                 }
             });
             return "ok".into();
@@ -405,6 +492,7 @@ impl Hyprland {
                 .unwrap();
             self.next_address += 1;
             let address = self.next_address;
+            self.note_given(address, &command);
             let start = self.terminal_start;
             self.starting
                 .push((Instant::now() + start, workspace.clone(), address));
@@ -1728,10 +1816,18 @@ fn restore_brings_back_home_and_where_you_were() {
     fs::write(env.state().join("session.json"), saved.to_string()).unwrap();
 
     env.ok(&["restore"]);
-    assert_eq!(env.hypr.lock().unwrap().windows, ["1", "3", "s1:1", "s1:2"]);
+    let mut windows = env.hypr.lock().unwrap().windows.clone();
+    windows.sort();
+    assert_eq!(windows, ["1", "3", "s1:1", "s1:2"]);
     assert_eq!(env.tab_names(0), json!({ "home:3": "notes" }));
     assert_eq!(env.active(), "s1:2");
-    assert!(env.hypr.lock().unwrap().evaluated.is_empty());
+    // `home`'s tabs stay where Omarchy has them.
+    let scripts = env.hypr.lock().unwrap().evaluated.clone();
+    assert!(
+        scripts
+            .iter()
+            .all(|s| !s.contains("hl.dsp.workspace.move("))
+    );
 }
 
 #[test]
@@ -1775,10 +1871,14 @@ fn restore_arranges_windows_as_they_were() {
     let scripts = env.hypr.lock().unwrap().evaluated.clone();
     assert_eq!(scripts.len(), 2, "one a tab");
     let split = format!(r#"split("address:0x{b:x}", "address:0x{a:x}", "d", 1.4000)"#);
-    assert!(scripts[0].contains(&split), "{}", scripts[0]);
-    assert!(scripts[0].contains(&format!(r#"focus("address:0x{a:x}")"#)));
+    assert!(
+        scripts
+            .iter()
+            .any(|s| s.contains(&split) && s.contains(&format!(r#"focus("address:0x{a:x}")"#))),
+        "{scripts:#?}"
+    );
     let full = format!(r#"mode = "maximized", action = "set", window = "address:0x{c:x}""#);
-    assert!(scripts[1].contains(&full), "{}", scripts[1]);
+    assert!(scripts.iter().any(|s| s.contains(&full)), "{scripts:#?}");
 }
 
 #[test]
@@ -1847,19 +1947,39 @@ fn restore_opens_the_browsers_windows_among_the_terminals() {
         fs::write(env.state().join("session.json"), saved.to_string()).unwrap();
         env.ok(&["restore"]);
         let hypr = env.hypr.lock().unwrap();
-        assert_eq!(hypr.browser_on, None, "the rule is gone");
-        // What they held is only kept if it's to be opened again.
+        assert!(hypr.classes_on.is_empty(), "all rules are gone");
+        // What they held is only noted as restored if it actually opened.
         let kept = fs::read_to_string(env.state().join("session-restored.json")).unwrap();
         assert_eq!(kept.contains("https://"), wanted, "{kept}");
         if !wanted {
             assert_eq!(hypr.windows, ["s1:1"]);
             continue;
         }
-        assert_eq!(hypr.windows, ["s1:1", "s1:1", "s2:2", "s3:1"]);
-        let (terminal, browser) = (hypr.addresses[0], hypr.addresses[1]);
+        let mut windows = hypr.windows.clone();
+        windows.sort();
+        assert_eq!(windows, ["s1:1", "s1:1", "s2:2", "s3:1"]);
+        let terminal = hypr
+            .addresses
+            .iter()
+            .zip(&hypr.windows)
+            .find_map(|(&a, w)| (w == "s1:1" && !hypr.classes.contains_key(&a)).then_some(a))
+            .unwrap();
+        let browser = hypr
+            .addresses
+            .iter()
+            .zip(&hypr.windows)
+            .find_map(|(&a, w)| {
+                (w == "s1:1" && hypr.classes.get(&a).map(String::as_str) == Some("chromium"))
+                    .then_some(a)
+            })
+            .unwrap();
         let split =
             format!(r#"split("address:0x{browser:x}", "address:0x{terminal:x}", "r", 0.8000)"#);
-        assert!(hypr.evaluated[0].contains(&split), "{}", hypr.evaluated[0]);
+        assert!(
+            hypr.evaluated.iter().any(|s| s.contains(&split)),
+            "{:#?}",
+            hypr.evaluated
+        );
         let opened = "'--new-window' 'https://b/' 'https://a/'";
         assert!(hypr.dispatched.iter().any(|d| d.contains(opened)));
         let opened = "'chrome-stub' '--profile-directory=Profile 1' '--new-window' 'https://d/'";
@@ -2952,12 +3072,11 @@ fn ls_without_hyprland_lists_what_it_remembers() {
 }
 
 #[test]
-fn watch_saves_what_browsers_hold_only_if_its_to_be_opened_again() {
-    for (config, kept) in [
-        ("", true),
-        ("[restore]\nbrowsers = false\n", false),
-        // It may be about to say not to: what was known stands.
-        ("[restore]\nbrowsers = ", true),
+fn watch_captures_browsers_ignoring_config_so_toggling_takes_effect_at_restore() {
+    for config in [
+        "",
+        "[restore]\nbrowsers = false\n",
+        "[restore]\nbrowsers = ",
     ] {
         let env = Env::new();
         env.write_config(config);
@@ -2986,8 +3105,240 @@ fn watch_saves_what_browsers_hold_only_if_its_to_be_opened_again() {
             thread::sleep(Duration::from_millis(20));
         }
         let text = fs::read_to_string(&file).unwrap();
-        assert_eq!(text.contains("https://a/"), kept, "{config}: {text}");
+        assert!(
+            text.contains("https://a/"),
+            "capture ignores config: {config}: {text}"
+        );
     }
+}
+
+#[test]
+fn watch_saves_other_apps_and_skips_dialogs_and_incognito_browsers() {
+    let env = Env::new();
+    env.add_terminal("s1:1", &env.dir("app"));
+    let addr = |w: String| u32::from_str_radix(w.trim_start_matches("0x"), 16).unwrap();
+    let files = addr(env.add_window("s1:1"));
+    let dialog = addr(env.add_window("s1:1"));
+    let incognito = addr(env.add_window("s1:1"));
+    let mystery = addr(env.add_window("s1:1"));
+    {
+        let mut hypr = env.hypr.lock().unwrap();
+        hypr.classes.insert(files, "Files".into());
+        hypr.classes.insert(dialog, "Files".into());
+        hypr.floating.insert(dialog);
+        hypr.shared.insert(dialog, files);
+        // Unnoted chromium (incognito): browser source returns Skip so it must
+        // NOT fall through to chromium.desktop.
+        hypr.classes.insert(incognito, "chromium".into());
+        hypr.classes.insert(mystery, "Mystery".into());
+    }
+    env.set_active("s1:1");
+
+    let watch = Watch::start(&env);
+    watch.next_rows(Duration::from_secs(3));
+    let file = env.state().join("session.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !file.exists() {
+        assert!(Instant::now() < deadline, "never saved");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    let windows = saved["spaces"][0]["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 2, "{saved}");
+    assert!(windows[0].get("terminal").is_some(), "{saved}");
+    assert_eq!(
+        windows[1]["app"],
+        json!({ "class": "Files", "entry": "files" })
+    );
+}
+
+#[test]
+fn watch_saves_and_restores_reported_non_terminal_app() {
+    let env = Env::new();
+    let docs = env.dir("docs");
+    let win = env.add_window("s1:1");
+    let addr = u32::from_str_radix(win.trim_start_matches("0x"), 16).unwrap();
+    let pid = 1000 + addr;
+    {
+        let mut hypr = env.hypr.lock().unwrap();
+        hypr.classes.insert(addr, "org.pwmt.zathura".into());
+        hypr.custom_apps
+            .insert("/opt/zathura-resume".into(), "org.pwmt.zathura".into());
+    }
+    fs::write(
+        env.cwds().join(format!("{pid}.window")),
+        json!({
+            "restore": {
+                "argv": ["/opt/zathura-resume", "/secret-token/doc.pdf"],
+                "cwd": docs
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    env.set_active("s1:1");
+
+    // 1. Capture saves the reported `restore` on the App record.
+    let watch = Watch::start(&env);
+    watch.next_rows(Duration::from_secs(3));
+    let file = env.state().join("session.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !file.exists() {
+        assert!(Instant::now() < deadline, "never saved");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let saved_text = fs::read_to_string(&file).unwrap();
+    let saved: Value = serde_json::from_str(&saved_text).unwrap();
+    assert_eq!(
+        saved["spaces"][0]["windows"][0]["app"],
+        json!({
+            "class": "org.pwmt.zathura",
+            "entry": "org.pwmt.zathura",
+            "restore": {
+                "argv": ["/opt/zathura-resume", "/secret-token/doc.pdf"],
+                "cwd": docs
+            }
+        })
+    );
+    drop(watch);
+
+    // 2. Even with `restore.apps = false`, a reported `restore` still runs its
+    //    own argv + cwd (not the desktop entry).
+    let env2 = Env::new();
+    env2.write_config("[restore]\napps = false\n");
+    env2.hypr.lock().unwrap().custom_apps.insert(
+        "/opt/zathura-resume".into(),
+        "org.pwmt.zathura".into(),
+    );
+    fs::create_dir_all(env2.state()).unwrap();
+    let mut prev: Value = serde_json::from_str(&saved_text).unwrap();
+    prev["instance"] = json!("before");
+    fs::write(env2.state().join("session.json"), prev.to_string()).unwrap();
+
+    let out = env2.ok(&["restore"]);
+    assert!(out.contains("Restored 1 space"), "{out}");
+    let hypr = env2.hypr.lock().unwrap();
+    assert_eq!(hypr.windows, ["s1:1"]);
+    assert!(hypr.classes_on.is_empty());
+    let expected = format!(
+        "cd -- '{}' && export SPACES_RESTORE=",
+        docs.display()
+    );
+    assert!(
+        hypr.dispatched.iter().any(|d| d.contains(&expected)
+            && d.contains("'/opt/zathura-resume' '/secret-token/doc.pdf'")),
+        "{:#?}",
+        hypr.dispatched
+    );
+    assert!(
+        !hypr.dispatched.iter().any(|d| d.contains("zathura.desktop")),
+        "reported restore must beat desktop entry"
+    );
+
+    // 3. When `cwd` is gone, restore skips it, drops the empty space before
+    //    `fresh_space`, and logs the skip reason without leaking command args.
+    fs::remove_dir_all(&docs).unwrap();
+    let env3 = Env::new();
+    fs::create_dir_all(env3.state()).unwrap();
+    fs::write(env3.state().join("session.json"), prev.to_string()).unwrap();
+    let output = env3.command(&["restore"]).output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stdout.contains("Restored 0 spaces"), "{stdout}");
+    assert!(stderr.contains("org.pwmt.zathura"), "{stderr}");
+    assert!(!stderr.contains("secret-token"), "must never log command: {stderr}");
+    assert!(env3.hypr.lock().unwrap().windows.is_empty());
+}
+
+#[test]
+fn restore_opens_desktop_entry_apps_and_fills_multiple_windows_from_one_start() {
+    // 1. With `restore.apps = false`, app-only spaces are dropped before
+    //    `fresh_space` so they don't take IDs or count as restored.
+    let env = Env::new();
+    env.write_config("[restore]\napps = false\n");
+    fs::create_dir_all(env.state()).unwrap();
+    let saved = json!({ "version": 1, "instance": "before", "spaces": [
+        { "id": "s1", "name": "Files", "windows": [
+            { "tab": 1, "app": { "class": "Files", "entry": "files" } },
+            { "tab": 2, "app": { "class": "Files", "entry": "files" } },
+        ] },
+    ] });
+    fs::write(env.state().join("session.json"), saved.to_string()).unwrap();
+    let out = env.ok(&["restore"]);
+    assert!(out.contains("Restored 0 spaces"), "{out}");
+    assert!(env.hypr.lock().unwrap().windows.is_empty());
+
+    // 2. With `restore.apps = true`, an app that reopens 2 windows on 1 start
+    //    (even without keeping SPACES_RESTORE) fills both identical places
+    //    without being launched a second time.
+    let env = Env::new();
+    {
+        let mut hypr = env.hypr.lock().unwrap();
+        hypr.windows_per_start.insert("Files".into(), 2);
+        hypr.drops_token.insert("Files".into());
+    }
+    fs::create_dir_all(env.state()).unwrap();
+    fs::write(env.state().join("session.json"), saved.to_string()).unwrap();
+    let out = env.ok(&["restore"]);
+    assert!(out.contains("Restored 1 space"), "{out}");
+    let hypr = env.hypr.lock().unwrap();
+    let mut windows = hypr.windows.clone();
+    windows.sort();
+    assert_eq!(windows, ["s1:1", "s1:2"]);
+    assert!(hypr.classes_on.is_empty(), "class rule cleaned up");
+    let starts = hypr
+        .dispatched
+        .iter()
+        .filter(|d| d.contains("'files.desktop'"))
+        .count();
+    assert_eq!(starts, 1, "one start filled both places: {:#?}", hypr.dispatched);
+}
+
+#[test]
+fn watch_brings_out_strays_and_disables_leftover_restore_rules() {
+    let env = Env::new();
+    env.add_window("s1:1");
+    env.set_active("s1:1");
+    let watch = Watch::start(&env);
+    watch.next_rows(Duration::from_secs(3));
+
+    let cleared = |within: Duration| {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            let hypr = env.hypr.lock().unwrap();
+            let no_hidden = !hypr.windows.iter().any(|w| w.starts_with("special:omarchy-spaces"));
+            let no_rules = hypr.classes_on.is_empty();
+            if no_hidden && no_rules {
+                return true;
+            }
+            drop(hypr);
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    };
+
+    // Simulate a running restore holding `.restore.lock` with an active rule.
+    fs::create_dir_all(env.state()).unwrap();
+    let restoring = fs::File::create(env.state().join(".restore.lock")).unwrap();
+    restoring.lock().unwrap();
+    env.hypr.lock().unwrap().classes_on.insert(
+        "omarchy-spaces-restore-1".into(),
+        ("^Files$".into(), "special:omarchy-spaces-1".into()),
+    );
+    let late = env.add_window("special:omarchy-spaces-1");
+    let late = late.trim_start_matches("0x");
+    env.event(&format!(
+        "openwindow>>{late},special:omarchy-spaces-1,Files,Home"
+    ));
+    assert!(!cleared(Duration::from_millis(600)));
+
+    // Once the restore lock is released (as when `space restore` is killed),
+    // `watch` moves the stray window out and turns off the leftover rule.
+    drop(restoring);
+    assert!(cleared(Duration::from_secs(3)));
+    assert_eq!(env.windows(), ["s1:1", "s1:1"]);
+    assert!(env.hypr.lock().unwrap().classes_on.is_empty());
 }
 
 /// A running `space watch`, its lines read on a thread.

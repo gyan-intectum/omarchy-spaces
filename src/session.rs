@@ -120,12 +120,32 @@ pub struct Window {
     pub fullscreen: u8,
 }
 
-/// What kind of window was saved: `"terminal": { ... }` or `"browser": { ... }`.
+/// What kind of window was saved: `"terminal": { ... }`, `"browser": { ... }`,
+/// or `"app": { ... }`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WindowKind {
     Terminal(Terminal),
     Browser(Browser),
+    App(App),
+}
+
+/// Any other app's window: its class, the desktop entry its class names (if
+/// any), and any `restore` command its process reported.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct App {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub class: String,
+    /// The desktop entry its class names, if any: the fallback command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// The `restore` its process reported in `windows/<pid>.json`, if any.
+    #[serde(
+        default,
+        deserialize_with = "space_session::deserialize_restore",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub restore: Option<Restore>,
 }
 
 /// A terminal window's folder, any agent conversation in it, and any
@@ -151,14 +171,21 @@ impl Window {
     pub fn terminal(&self) -> Option<&Terminal> {
         match &self.kind {
             WindowKind::Terminal(terminal) => Some(terminal),
-            WindowKind::Browser(_) => None,
+            _ => None,
         }
     }
 
     pub fn browser(&self) -> Option<&Browser> {
         match &self.kind {
             WindowKind::Browser(browser) => Some(browser),
-            WindowKind::Terminal(_) => None,
+            _ => None,
+        }
+    }
+
+    pub fn app(&self) -> Option<&App> {
+        match &self.kind {
+            WindowKind::App(app) => Some(app),
+            _ => None,
         }
     }
 }
@@ -190,6 +217,7 @@ impl Session {
                 let restore = w
                     .terminal()
                     .and_then(|t| t.restore.as_ref())
+                    .or_else(|| w.app().and_then(|a| a.restore.as_ref()))
                     .map(|_| format!("{} restore", w.address));
                 [Some(w.address.clone()), talk, restore]
             })
@@ -705,6 +733,21 @@ mod tests {
             {"tab":1,"terminal":{"folder":"/x","restore":["space-rex","attach"]},"address":"0x/x"}]}]}"#;
         fs::write(&path, saved).unwrap();
         assert_eq!(read(&path).unwrap(), Some(session("a", &["/x"])));
+
+        // Non-terminal apps serialize class, optional entry, and optional restore,
+        // and `parts()` tracks `App.restore` for the `KEPT` debounce.
+        let mut with_app = session("a", &["/x"]);
+        with_app.spaces[0].windows[0].kind = WindowKind::App(App {
+            class: "org.pwmt.zathura".into(),
+            entry: Some("org.pwmt.zathura".into()),
+            restore: Some(Restore::new(vec![
+                "/home/u/.local/bin/zathura-resume".into(),
+                "/docs/a.pdf".into(),
+            ])),
+        });
+        write(&path, &with_app).unwrap();
+        assert_eq!(read(&path).unwrap(), Some(with_app.clone()));
+        assert!(with_app.parts().contains("0x/x restore"));
     }
 
     #[test]
