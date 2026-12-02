@@ -31,6 +31,7 @@ use crate::live::{Live, Row, Snapshot, SpaceWindow};
 use crate::monitors::Blocks;
 use crate::name::{self, HOME};
 use crate::paths;
+use crate::placeholder;
 use crate::reserve;
 use crate::session::{self, Session};
 use crate::shell;
@@ -48,6 +49,11 @@ const SETTLE: Duration = Duration::from_millis(500);
 /// How often to check whether a restored terminal command exited before mapping
 /// a window (`RestoreWaitingGuard`).
 const POLL: Duration = Duration::from_millis(50);
+
+/// How long to keep the placeholder rule alive after all real windows have
+/// settled, so a `qs -p` process that lost the race to fast terminals still
+/// lands on `HIDDEN` and gets closed immediately instead of popping up late.
+const PLACEHOLDER_DRAIN: Duration = Duration::from_millis(500);
 
 /// Where restored windows wait out of sight until their tab is shown whole:
 /// here for terminals, or `<HIDDEN>-<n>` for each class lane.
@@ -147,6 +153,9 @@ pub(crate) fn capture_window(
     browsers: &Browsers,
     entries: &desktop::Entries,
 ) -> Capture {
+    if placeholder::is_placeholder(&window.class, &window.title) {
+        return Capture::Skip;
+    }
     for outcome in [
         capture_terminal(window, live),
         capture_reported(window, live, entries),
@@ -778,7 +787,16 @@ struct Slot {
     launch: Option<Launch>,
     token: String,
     address: Option<String>,
+    placeholder: Option<String>,
     pending: bool,
+}
+
+impl Slot {
+    /// The window currently representing this slot on screen: its real window,
+    /// or its placeholder until the real window arrives.
+    fn shown(&self) -> Option<&str> {
+        self.address.as_deref().or(self.placeholder.as_deref())
+    }
 }
 
 /// A space being restored.
@@ -814,6 +832,7 @@ impl Restoring {
                 launch,
                 token: format!("{pid}-{id}-{n}"),
                 address: None,
+                placeholder: None,
             })
             .collect();
         Self {
@@ -833,13 +852,14 @@ impl Restoring {
             .position(|slot| slot.address.is_none() && slot.token == token)
     }
 
-    fn tab_ready(&self, key: u8) -> bool {
-        !self
-            .saved
-            .windows
-            .iter()
-            .zip(&self.slots)
-            .any(|(w, slot)| w.tab == key && slot.pending)
+    fn slot_by_token(&self, token: &str) -> Option<usize> {
+        self.slots.iter().position(|slot| slot.token == token)
+    }
+
+    fn tab_ready(&self, key: u8, with_placeholders: bool) -> bool {
+        !self.saved.windows.iter().zip(&self.slots).any(|(w, slot)| {
+            w.tab == key && slot.pending && (!with_placeholders || slot.shown().is_none())
+        })
     }
 
     fn tabs(&self) -> BTreeSet<u8> {
@@ -866,18 +886,54 @@ impl Restoring {
         self.slots.iter().map(|slot| slot.address.clone()).collect()
     }
 
+    fn shown_addresses(&self) -> Vec<Option<String>> {
+        self.slots
+            .iter()
+            .map(|slot| slot.shown().map(str::to_string))
+            .collect()
+    }
+
+    /// Accepts a placeholder window for slot `n`, or closes it immediately if
+    /// the real window already arrived or the tab has already been revealed.
+    fn placeholder_opened(
+        &mut self,
+        hypr: &Hypr,
+        n: usize,
+        address: String,
+        opened: &mut HashSet<String>,
+        with_placeholders: bool,
+    ) {
+        let key = self.saved.windows[n].tab;
+        if self.shown_tabs.contains(&key) || !self.slots[n].pending {
+            if let Err(e) = hypr.dispatch(&hypr::close_window(&address)) {
+                eprintln!("space: warning: {e:#}");
+            }
+            return;
+        }
+        if let Err(e) = hypr.dispatch(&hypr::stop_animating(&address)) {
+            eprintln!("space: warning: {e:#}");
+        }
+        opened.insert(address.clone());
+        self.slots[n].placeholder = Some(address);
+        if self.tab_ready(key, with_placeholders) {
+            self.reveal_tab(hypr, key);
+        }
+    }
+
     /// Records that slot `n` finished (with `Some(address)` or without one),
-    /// reveals its tab if all slots on that tab have settled, or re-arranges
-    /// the tab if it was already shown.
+    /// reveals its tab if all slots on that tab are ready, or swaps the real
+    /// window in for its placeholder if the tab was already shown.
     fn finish_slot(
         &mut self,
         hypr: &Hypr,
         n: usize,
         address: Option<String>,
         opened: &mut HashSet<String>,
+        with_placeholders: bool,
     ) {
         let key = self.saved.windows[n].tab;
         self.slots[n].pending = false;
+        let removed = self.slots[n].placeholder.take();
         if let Some(address) = address {
             if let Err(e) = hypr.dispatch(&hypr::stop_animating(&address)) {
                 eprintln!("space: warning: {e:#}");
@@ -888,18 +944,41 @@ impl Restoring {
             self.slots[n].address = Some(address);
             if self.shown_tabs.contains(&key) {
                 self.prune_closed(hypr);
-                self.arrange(hypr, key);
+                self.arrange(hypr, key, removed.as_slice());
+                if let Some(placeholder) = &removed
+                    && let Err(e) = hypr.dispatch(&hypr::close_window(placeholder))
+                {
+                    eprintln!("space: warning: {e:#}");
+                }
                 let _ = self.describe();
                 return;
             }
+            if let Some(placeholder) = &removed
+                && let Err(e) = hypr.dispatch(&hypr::close_window(placeholder))
+            {
+                eprintln!("space: warning: {e:#}");
+            }
+        } else if self.shown_tabs.contains(&key) {
+            if let Some(placeholder) = &removed {
+                self.prune_closed(hypr);
+                self.arrange(hypr, key, std::slice::from_ref(placeholder));
+                if let Err(e) = hypr.dispatch(&hypr::close_window(placeholder)) {
+                    eprintln!("space: warning: {e:#}");
+                }
+            }
+            return;
+        } else if let Some(placeholder) = &removed
+            && let Err(e) = hypr.dispatch(&hypr::close_window(placeholder))
+        {
+            eprintln!("space: warning: {e:#}");
         }
-        if !self.shown_tabs.contains(&key) && self.tab_ready(key) {
+        if !self.shown_tabs.contains(&key) && self.tab_ready(key, with_placeholders) {
             self.reveal_tab(hypr, key);
         }
     }
 
-    /// Moves all arrived windows on tab `key` onto the tab and arranges them
-    /// in one animation-free script.
+    /// Moves all arrived windows (and placeholders) on tab `key` onto the tab
+    /// and arranges them in one animation-free script.
     fn reveal_tab(&mut self, hypr: &Hypr, key: u8) {
         self.shown_tabs.insert(key);
         self.prune_closed(hypr);
@@ -908,20 +987,21 @@ impl Restoring {
             .windows
             .iter()
             .zip(&self.slots)
-            .any(|(w, s)| w.tab == key && s.address.is_some());
+            .any(|(w, s)| w.tab == key && s.shown().is_some());
         if has_any {
-            self.arrange(hypr, key);
+            self.arrange(hypr, key, &[]);
+            reserve::release(&paths::reserved_dir(), &session_workspace(&self.id, key));
             if let Err(e) = self.describe() {
                 eprintln!("space: warning: {e:#}");
             }
         }
     }
 
-    /// Drops any restored window addresses that have already closed (such as
-    /// a self-restored attach command whose remote pane was closed while away),
-    /// so `arrange()` cleanly redistributes their room.
+    /// Drops any restored window (or placeholder) addresses that have already
+    /// closed (such as a self-restored attach command whose remote pane was
+    /// closed while away), so `arrange()` cleanly redistributes their room.
     fn prune_closed(&mut self, hypr: &Hypr) {
-        if !self.slots.iter().any(|slot| slot.address.is_some()) {
+        if !self.slots.iter().any(|slot| slot.shown().is_some()) {
             return;
         }
         let Ok(clients) = hypr.clients() else {
@@ -936,13 +1016,22 @@ impl Restoring {
             {
                 slot.address = None;
             }
+            if slot
+                .placeholder
+                .as_deref()
+                .is_some_and(|addr| !live.contains(addr))
+            {
+                slot.placeholder = None;
+            }
         }
     }
 
-    /// Arranges a tab's windows as they were, moving any not yet on the tab.
-    fn arrange(&self, hypr: &Hypr, key: u8) {
-        let addresses = self.addresses();
-        if let Err(e) = arrange(hypr, &self.id, key, &self.saved, &addresses) {
+    /// Arranges a tab's windows as they were, moving any not yet on the tab
+    /// and moving any `remove`d placeholders back to `HIDDEN`.
+    fn arrange(&self, hypr: &Hypr, key: u8, remove: &[String]) {
+        let shown = self.shown_addresses();
+        let real = self.addresses();
+        if let Err(e) = arrange(hypr, &self.id, key, &self.saved, &shown, &real, remove) {
             eprintln!("space: warning: {e:#}");
         }
     }
@@ -1025,7 +1114,14 @@ struct TerminalLane {
 }
 
 impl TerminalLane {
-    fn start_all(&mut self, hypr: &Hypr, spaces: &mut [Restoring], has_uwsm_app: bool) {
+    fn start_all(
+        &mut self,
+        hypr: &Hypr,
+        spaces: &mut [Restoring],
+        opened: &mut HashSet<String>,
+        has_uwsm_app: bool,
+        with_placeholders: bool,
+    ) {
         let on = format!("{HIDDEN} silent");
         let now = Instant::now();
         for (s, space) in spaces.iter_mut().enumerate() {
@@ -1038,7 +1134,7 @@ impl TerminalLane {
                 let cmd = launch_command(launch, &space.id, token, has_uwsm_app);
                 if let Err(e) = hypr.dispatch(&hypr::exec_on(&cmd, &on)) {
                     eprintln!("space: warning: {e:#}");
-                    space.slots[n].pending = false;
+                    space.finish_slot(hypr, n, None, opened, with_placeholders);
                     continue;
                 }
                 self.started.push(StartedTerminal {
@@ -1059,18 +1155,19 @@ impl TerminalLane {
         hypr: &Hypr,
         spaces: &mut [Restoring],
         opened: &mut HashSet<String>,
+        with_placeholders: bool,
         now: Instant,
     ) {
         let mut i = 0;
         while i < self.started.len() {
             if self.started[i].guard.exited_early() {
                 let (s, n) = self.started.remove(i).place;
-                spaces[s].finish_slot(hypr, n, None, opened);
+                spaces[s].finish_slot(hypr, n, None, opened, with_placeholders);
             } else if now >= self.started[i].deadline {
                 let (s, n) = self.started.remove(i).place;
                 let workspace = session_workspace(&spaces[s].id, spaces[s].saved.windows[n].tab);
                 eprintln!("space: warning: no terminal yet on {workspace}");
-                spaces[s].finish_slot(hypr, n, None, opened);
+                spaces[s].finish_slot(hypr, n, None, opened, with_placeholders);
             } else {
                 i += 1;
             }
@@ -1144,6 +1241,7 @@ impl ClassLane {
         spaces: &mut [Restoring],
         opened: &mut HashSet<String>,
         has_uwsm_app: bool,
+        with_placeholders: bool,
         now: Instant,
     ) {
         while self.in_flight.is_none() {
@@ -1157,7 +1255,7 @@ impl ClassLane {
             let cmd = launch_command(&launch, &spaces[s].id, &spaces[s].slots[n].token, has_uwsm_app);
             if let Err(e) = hypr.dispatch(&hypr::exec(&cmd)) {
                 eprintln!("space: warning: {e:#}");
-                spaces[s].finish_slot(hypr, n, None, opened);
+                spaces[s].finish_slot(hypr, n, None, opened, with_placeholders);
                 continue;
             }
             self.in_flight = Some(InFlight {
@@ -1176,6 +1274,7 @@ impl ClassLane {
         spaces: &mut [Restoring],
         opened: &mut HashSet<String>,
         has_uwsm_app: bool,
+        with_placeholders: bool,
         now: Instant,
     ) {
         if let Some(in_flight) = &self.in_flight {
@@ -1195,16 +1294,16 @@ impl ClassLane {
                 let label = window_label(&spaces[s].saved.windows[n]).to_string();
                 eprintln!("space: warning: {label} didn't open a window in time");
                 self.in_flight = None;
-                spaces[s].finish_slot(hypr, n, None, opened);
+                spaces[s].finish_slot(hypr, n, None, opened, with_placeholders);
                 for (qs, qn) in std::mem::take(&mut self.queued) {
-                    spaces[qs].finish_slot(hypr, qn, None, opened);
+                    spaces[qs].finish_slot(hypr, qn, None, opened, with_placeholders);
                 }
                 self.disable_rule(hypr);
                 return;
             }
         }
         if self.in_flight.is_none() {
-            self.start_next(hypr, spaces, opened, has_uwsm_app, now);
+            self.start_next(hypr, spaces, opened, has_uwsm_app, with_placeholders, now);
         }
     }
 
@@ -1345,6 +1444,51 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
     let mut opened: HashSet<String> = HashSet::new();
     let mut landed = false;
 
+    // Open translucent icon placeholders for all planned slots from one `qs -p`
+    // process so tabs can reveal immediately while slow apps are still starting.
+    let has_terminals = spaces
+        .iter()
+        .any(|s| s.slots.iter().any(|slot| matches!(slot.launch, Some(Launch::Terminal { .. }))));
+    let terminal_entry = has_terminals.then(launch::terminal_entry).flatten();
+    let placeholder_specs: Vec<placeholder::Spec> = spaces
+        .iter()
+        .flat_map(|space| {
+            space
+                .saved
+                .windows
+                .iter()
+                .zip(&space.slots)
+                .filter_map(|(window, slot)| {
+                    slot.launch.as_ref()?;
+                    Some(placeholder::spec(
+                        &slot.token,
+                        window,
+                        terminal_entry.as_deref(),
+                        &entries,
+                    ))
+                })
+        })
+        .collect();
+    let mut placeholder_rule = None;
+    let mut waiting_placeholders = false;
+    let mut placeholders_remaining = 0usize;
+    if !placeholder_specs.is_empty() && launch::on_path("qs") {
+        let rule = placeholder::Rule::enable(&hypr, HIDDEN);
+        match placeholder::open(&hypr, HIDDEN, &placeholder_specs) {
+            Ok(()) => {
+                placeholder_rule = Some(rule);
+                waiting_placeholders = true;
+                placeholders_remaining = placeholder_specs.len();
+            }
+            Err(e) => {
+                eprintln!("space: warning: {e:#}");
+                drop(rule);
+            }
+        }
+    }
+    let placeholder_deadline = Instant::now() + placeholder::TIMEOUT;
+    let mut drain_deadline: Option<Instant> = None;
+
     let mut class_lanes = LaneRules {
         hypr: &hypr,
         lanes: build_class_lanes(&spaces),
@@ -1354,17 +1498,57 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
     }
 
     let mut terminals = TerminalLane::default();
-    terminals.start_all(&hypr, &mut spaces, has_uwsm_app);
+    terminals.start_all(
+        &hypr,
+        &mut spaces,
+        &mut opened,
+        has_uwsm_app,
+        waiting_placeholders,
+    );
     let start_instant = Instant::now();
     for lane in &mut class_lanes.lanes {
-        lane.start_next(&hypr, &mut spaces, &mut opened, has_uwsm_app, start_instant);
+        lane.start_next(
+            &hypr,
+            &mut spaces,
+            &mut opened,
+            has_uwsm_app,
+            waiting_placeholders,
+            start_instant,
+        );
     }
 
     loop {
         let now = Instant::now();
-        terminals.check(&hypr, &mut spaces, &mut opened, now);
+        if waiting_placeholders && now >= placeholder_deadline {
+            waiting_placeholders = false;
+            if let Some(rule) = &mut placeholder_rule {
+                rule.disable();
+            }
+            for space in &mut spaces {
+                for key in space.tabs() {
+                    if !space.shown_tabs.contains(&key)
+                        && space
+                            .saved
+                            .windows
+                            .iter()
+                            .zip(&space.slots)
+                            .any(|(w, s)| w.tab == key && s.shown().is_some())
+                    {
+                        space.reveal_tab(&hypr, key);
+                    }
+                }
+            }
+        }
+        terminals.check(&hypr, &mut spaces, &mut opened, waiting_placeholders, now);
         for lane in &mut class_lanes.lanes {
-            lane.check(&hypr, &mut spaces, &mut opened, has_uwsm_app, now);
+            lane.check(
+                &hypr,
+                &mut spaces,
+                &mut opened,
+                has_uwsm_app,
+                waiting_placeholders,
+                now,
+            );
         }
         if !landed
             && let Some(active) = spaces.iter().find(|s| s.saved.active)
@@ -1372,12 +1556,29 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
             landed = go_back(&hypr, &start, &opened, active.back().as_deref(), false)?;
         }
 
-        let until = terminals
+        let work_due = terminals
             .due()
             .into_iter()
             .chain(class_lanes.lanes.iter().filter_map(|l| l.due(&spaces)))
             .min();
-        let Some(until) = until else {
+        let placeholder_due = if !waiting_placeholders || placeholders_remaining == 0 {
+            None
+        } else if work_due.is_some() {
+            Some(placeholder_deadline)
+        } else {
+            let drain = *drain_deadline
+                .get_or_insert_with(|| (now + PLACEHOLDER_DRAIN).min(placeholder_deadline));
+            if now >= drain {
+                waiting_placeholders = false;
+                if let Some(rule) = &mut placeholder_rule {
+                    rule.disable();
+                }
+                None
+            } else {
+                Some(drain)
+            }
+        };
+        let Some(until) = work_due.into_iter().chain(placeholder_due).min() else {
             break;
         };
         let mut left = until.saturating_duration_since(now);
@@ -1392,9 +1593,36 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
                 continue;
             }
         };
-        let Some((address, workspace, _, _)) = window_opened(&event) else {
+        let Some((address, workspace, class, title)) = window_opened(&event) else {
             continue;
         };
+        if placeholder::is_placeholder(&class, &title) {
+            if let Some(token) = placeholder::token_of_title(&title)
+                && let Some((s, n)) = spaces
+                    .iter()
+                    .enumerate()
+                    .find_map(|(s, space)| Some((s, space.slot_by_token(token)?)))
+            {
+                placeholders_remaining = placeholders_remaining.saturating_sub(1);
+                if placeholders_remaining == 0
+                    && let Some(rule) = &mut placeholder_rule
+                {
+                    rule.disable();
+                }
+                if workspace == HIDDEN && waiting_placeholders {
+                    spaces[s].placeholder_opened(
+                        &hypr,
+                        n,
+                        address,
+                        &mut opened,
+                        waiting_placeholders,
+                    );
+                } else if let Err(e) = hypr.dispatch(&hypr::close_window(&address)) {
+                    eprintln!("space: warning: {e:#}");
+                }
+            }
+            continue;
+        }
         let opened_win = OpenedWindow {
             token: token_of(&hypr, &address),
             address,
@@ -1404,11 +1632,18 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
             match_window(&opened_win, &spaces, &mut class_lanes.lanes, Instant::now())
         {
             terminals.take((s, n));
-            spaces[s].finish_slot(&hypr, n, Some(opened_win.address), &mut opened);
+            spaces[s].finish_slot(
+                &hypr,
+                n,
+                Some(opened_win.address),
+                &mut opened,
+                waiting_placeholders,
+            );
         }
     }
 
-    // Drop class rules before final stray cleanup.
+    // Drop placeholder and class rules before final stray cleanup.
+    drop(placeholder_rule);
     drop(class_lanes);
 
     for space in &mut spaces {
@@ -1562,15 +1797,21 @@ pub(crate) fn bring_out_strays(hypr: &Hypr) -> bool {
     }
 }
 
-/// Moves windows still sitting on hidden workspaces: if a window's token
-/// matches an unclaimed place, moves it onto its tab with a full arrange; any
-/// other window moves to the active workspace and animates again.
+/// Moves windows still sitting on hidden workspaces: placeholders are closed,
+/// windows whose token matches an unclaimed place move onto their tab with a
+/// full arrange, and any other window moves to the active workspace.
 fn bring_out_late(hypr: &Hypr, spaces: &mut [Restoring], opened: &mut HashSet<String>) {
     let (Ok(clients), Ok(here)) = (hypr.clients(), hypr.active_workspace()) else {
         return;
     };
     let here = hypr::selector_for(&hypr.workspaces().unwrap_or_default(), &here.name);
     for client in clients.iter().filter(|c| is_hidden(&c.workspace.name)) {
+        if placeholder::is_placeholder(&client.class, &client.title) {
+            if let Err(e) = hypr.dispatch(&hypr::close_window(&client.address)) {
+                eprintln!("space: warning: {e:#}");
+            }
+            continue;
+        }
         let found = u32::try_from(client.pid)
             .ok()
             .and_then(|pid| terminal::given(pid, shell::RESTORE))
@@ -1581,7 +1822,9 @@ fn bring_out_late(hypr: &Hypr, spaces: &mut [Restoring], opened: &mut HashSet<St
                     .find_map(|(s, space)| Some((s, space.unclaimed_by_token(&token)?)))
             });
         match found {
-            Some((s, n)) => spaces[s].finish_slot(hypr, n, Some(client.address.clone()), opened),
+            Some((s, n)) => {
+                spaces[s].finish_slot(hypr, n, Some(client.address.clone()), opened, false)
+            }
             None => {
                 let moved = hypr.dispatch(&hypr::move_window(Some(&client.address), &here, false));
                 let animated =
@@ -1594,27 +1837,34 @@ fn bring_out_late(hypr: &Hypr, spaces: &mut [Restoring], opened: &mut HashSet<St
     }
 }
 
-/// Arranges a restored tab's windows as they were, moving any window not yet on
-/// the tab onto it in the same animation-free script.
+/// Arranges a restored tab's windows as they were, moving any `remove`d
+/// placeholders back to `HIDDEN` and any window not yet on the tab onto it in
+/// the same animation-free script. Only real windows (`real`) are scheduled to
+/// re-enable animations.
 fn arrange(
     hypr: &Hypr,
     id: &str,
     key: u8,
     saved: &session::Space,
-    addresses: &[Option<String>],
+    shown: &[Option<String>],
+    real: &[Option<String>],
+    remove: &[String],
 ) -> Result<()> {
     let default = session::Layout::default();
     let was = saved.layouts.get(&key).unwrap_or(&default);
     let name = session_workspace(id, key);
     let target = live_selector(hypr, id, key);
     let clients = hypr.clients().unwrap_or_default();
-    let mut moves = Vec::new();
+    let mut moves: Vec<(String, String)> = remove
+        .iter()
+        .map(|addr| (addr.clone(), HIDDEN.to_string()))
+        .collect();
     let mut animate = Vec::new();
     for (n, saved_win) in saved.windows.iter().enumerate() {
         if saved_win.tab != key {
             continue;
         }
-        let Some(address) = addresses.get(n).and_then(|a| a.as_deref()) else {
+        let Some(address) = shown.get(n).and_then(|a| a.as_deref()) else {
             continue;
         };
         let already_there = clients
@@ -1622,7 +1872,9 @@ fn arrange(
             .any(|c| c.address == address && c.workspace.name == name);
         if !already_there {
             moves.push((address.to_string(), target.clone()));
-            animate.push(address.to_string());
+            if real.get(n).and_then(|a| a.as_deref()) == Some(address) {
+                animate.push(address.to_string());
+            }
         }
     }
 
@@ -1645,7 +1897,7 @@ fn arrange(
         .filter(|monitor| on.as_deref() != Some(*monitor))
         .filter(|monitor| monitors.iter().any(|m| m.name == *monitor));
 
-    let window = |n: &usize| addresses.get(*n).cloned().flatten();
+    let window = |n: &usize| shown.get(*n).cloned().flatten();
     let mut tab = layout::Tab {
         tiles: was
             .tiles
@@ -1864,6 +2116,14 @@ mod tests {
                 &entries
             ),
             Capture::Pass
+        );
+
+        // Placeholder windows are skipped even if Quickshell has a desktop entry.
+        let mut ph = space_win("0x7", 60, "org.quickshell", false);
+        ph.title = placeholder::title("1-s1-0");
+        assert_eq!(
+            capture_window(&ph, &live, std::slice::from_ref(&ph), &browsers, &entries),
+            Capture::Skip
         );
     }
 

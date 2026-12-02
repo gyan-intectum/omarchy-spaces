@@ -20,6 +20,7 @@ pub mod live;
 pub mod monitors;
 pub mod name;
 pub mod paths;
+pub mod placeholder;
 pub mod pty;
 pub mod reserve;
 pub mod restore;

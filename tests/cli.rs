@@ -47,6 +47,8 @@ struct Hyprland {
     /// The class of windows each rule on has open somewhere, and where, by
     /// the rule's name.
     classes_on: std::collections::HashMap<String, (String, String)>,
+    /// The titles of restored windows' placeholders opened via `qs -p`.
+    placeholders: Vec<String>,
     /// Windows run by another window's process, by that one's address.
     shared: std::collections::HashMap<u32, u32>,
     /// Explicit PID overrides for windows, by address (used to test real `/proc` ancestry).
@@ -86,7 +88,8 @@ const STUBS: &[(&str, &str)] = &[
     ("uwsm-app", "shift; exec \"$@\""),
     (
         "xdg-terminal-exec",
-        "pwd >> \"$HOME/launched\"\n\
+        "[ \"$1\" = --print-id ] && { echo kitty.desktop; exit 0; }\n\
+         pwd >> \"$HOME/launched\"\n\
          shift; echo \"$*\" >> \"$HOME/ran\"\n\
          echo \"$SPACES_RESUME\" >> \"$HOME/resumed\"\n\
          echo \"$SPACES_RUN\" >> \"$HOME/runs\"\n\
@@ -96,6 +99,7 @@ const STUBS: &[(&str, &str)] = &[
     ("kitty", "pwd >> \"$HOME/launched-for-real\""),
     ("chromium", "pwd >> \"$HOME/launched-for-real\""),
     ("chrome-stub", "pwd >> \"$HOME/launched-for-real\""),
+    ("qs", "echo qs >> \"$HOME/launched-for-real\""),
 ];
 
 /// Browsers: their desktop entry, which is their windows' class too, and the
@@ -458,7 +462,8 @@ impl Hyprland {
             self.show_started();
             let listeners = Arc::clone(&self.listeners);
             thread::spawn(move || {
-                thread::sleep(Duration::from_millis(50));
+                // Slower than placeholders (100ms), as browsers/apps are.
+                thread::sleep(Duration::from_millis(150));
                 for address in opened {
                     for stream in listeners.lock().unwrap().iter_mut() {
                         let _ = writeln!(stream, "openwindow>>{address:x},{on},{class},New Tab");
@@ -481,6 +486,40 @@ impl Hyprland {
                 .replace("\\\\", "\\");
             let workspace = field(expression, "workspace").unwrap();
             let workspace = self.resolve(workspace.trim_end_matches(" silent").to_string());
+            if let Some(list) = command.split("SPACES_PLACEHOLDERS='").nth(1)
+                && command.contains(" qs -p ")
+            {
+                assert!(
+                    self.classes_on
+                        .contains_key("omarchy-spaces-restore-placeholders"),
+                    "placeholder rule must be enabled before launching qs"
+                );
+                let list: Vec<Value> =
+                    serde_json::from_str(list.split('\'').next().unwrap()).unwrap();
+                for window in list {
+                    let title = window["title"].as_str().unwrap().to_string();
+                    self.next_address += 1;
+                    let address = self.next_address;
+                    self.classes.insert(address, "org.quickshell".into());
+                    self.titles.insert(address, title.clone());
+                    self.windows.push(workspace.clone());
+                    self.addresses.push(address);
+                    self.ensure(&workspace);
+                    self.placeholders.push(title.clone());
+                    let listeners = Arc::clone(&self.listeners);
+                    let on = workspace.clone();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(100));
+                        for stream in listeners.lock().unwrap().iter_mut() {
+                            let _ = writeln!(
+                                stream,
+                                "openwindow>>{address:x},{on},org.quickshell,{title}"
+                            );
+                        }
+                    });
+                }
+                return "ok".into();
+            }
             std::process::Command::new("sh")
                 .arg("-c")
                 .arg(&command)
@@ -1882,6 +1921,39 @@ fn restore_arranges_windows_as_they_were() {
 }
 
 #[test]
+fn restore_shows_a_slow_terminals_tab_with_its_placeholder() {
+    let env = Env::new();
+    let notes = env.dir("notes");
+    env.hypr.lock().unwrap().terminal_start = Duration::from_millis(400);
+    fs::create_dir_all(env.state()).unwrap();
+    let saved = json!({ "instance": "before", "spaces": [{ "windows": [
+        { "tab": 1, "terminal": { "folder": notes } },
+    ] }] });
+    fs::write(env.state().join("session.json"), saved.to_string()).unwrap();
+    env.ok(&["restore"]);
+    let hypr = env.hypr.lock().unwrap();
+    assert!(hypr.classes_on.is_empty(), "placeholder rule is gone");
+    assert_eq!(hypr.windows, ["s1:1"], "terminal replaced its placeholder");
+    let (&placeholder, _) = hypr.titles.iter().next().unwrap();
+    let terminal = hypr.addresses[0];
+    assert_ne!(terminal, placeholder);
+    let shown = format!(
+        r#"workspace = "name:s1:1", follow = false, window = "address:0x{placeholder:x}""#
+    );
+    assert!(hypr.evaluated[0].contains(&shown), "{}", hypr.evaluated[0]);
+    let away = format!(
+        r#"workspace = "special:omarchy-spaces", follow = false, window = "address:0x{placeholder:x}""#
+    );
+    let swapped =
+        format!(r#"workspace = "name:s1:1", follow = false, window = "address:0x{terminal:x}""#);
+    assert!(
+        hypr.evaluated[1].contains(&away) && hypr.evaluated[1].contains(&swapped),
+        "{}",
+        hypr.evaluated[1]
+    );
+}
+
+#[test]
 fn restore_picks_up_conversations_where_they_were() {
     let id = "be6fb713-2beb-4233-86c2-266ee407ec56";
     for resume in [true, false] {
@@ -1958,6 +2030,8 @@ fn restore_opens_the_browsers_windows_among_the_terminals() {
         let mut windows = hypr.windows.clone();
         windows.sort();
         assert_eq!(windows, ["s1:1", "s1:1", "s2:2", "s3:1"]);
+        // One placeholder per launched window (none for the skipped `sh` entry).
+        assert_eq!(hypr.placeholders.len(), 4, "{:?}", hypr.placeholders);
         let terminal = hypr
             .addresses
             .iter()
@@ -1973,11 +2047,28 @@ fn restore_opens_the_browsers_windows_among_the_terminals() {
                     .then_some(a)
             })
             .unwrap();
+        let (&placeholder, _) = hypr
+            .titles
+            .iter()
+            .find(|(_, title)| title.ends_with("-s1-1"))
+            .unwrap();
+        let ph_split =
+            format!(r#"split("address:0x{placeholder:x}", "address:0x{terminal:x}", "r", 0.8000)"#);
+        assert!(
+            hypr.evaluated.iter().any(|s| s.contains(&ph_split)),
+            "s1:1 should reveal with browser placeholder first: {:#?}",
+            hypr.evaluated
+        );
         let split =
             format!(r#"split("address:0x{browser:x}", "address:0x{terminal:x}", "r", 0.8000)"#);
+        let away = format!(
+            r#"go(hl.dsp.window.move({{ workspace = "special:omarchy-spaces", follow = false, window = "address:0x{placeholder:x}" }}))"#
+        );
         assert!(
-            hypr.evaluated.iter().any(|s| s.contains(&split)),
-            "{:#?}",
+            hypr.evaluated
+                .iter()
+                .any(|s| s.contains(&split) && s.contains(&away)),
+            "browser should swap placeholder out in one arrange script: {:#?}",
             hypr.evaluated
         );
         let opened = "'--new-window' 'https://b/' 'https://a/'";
@@ -3121,6 +3212,7 @@ fn watch_saves_other_apps_and_skips_dialogs_and_incognito_browsers() {
     let dialog = addr(env.add_window("s1:1"));
     let incognito = addr(env.add_window("s1:1"));
     let mystery = addr(env.add_window("s1:1"));
+    let placeholder = addr(env.add_window("s1:1"));
     {
         let mut hypr = env.hypr.lock().unwrap();
         hypr.classes.insert(files, "Files".into());
@@ -3131,6 +3223,9 @@ fn watch_saves_other_apps_and_skips_dialogs_and_incognito_browsers() {
         // NOT fall through to chromium.desktop.
         hypr.classes.insert(incognito, "chromium".into());
         hypr.classes.insert(mystery, "Mystery".into());
+        hypr.classes.insert(placeholder, "org.quickshell".into());
+        hypr.titles
+            .insert(placeholder, "omarchy-spaces placeholder 1-s1-0".into());
     }
     env.set_active("s1:1");
 
@@ -3318,23 +3413,40 @@ fn watch_brings_out_strays_and_disables_leftover_restore_rules() {
         false
     };
 
-    // Simulate a running restore holding `.restore.lock` with an active rule.
+    // Simulate a running restore holding `.restore.lock` with active rules and
+    // both a stray app window and a stray placeholder.
     fs::create_dir_all(env.state()).unwrap();
     let restoring = fs::File::create(env.state().join(".restore.lock")).unwrap();
     restoring.lock().unwrap();
-    env.hypr.lock().unwrap().classes_on.insert(
-        "omarchy-spaces-restore-1".into(),
-        ("^Files$".into(), "special:omarchy-spaces-1".into()),
-    );
+    {
+        let mut hypr = env.hypr.lock().unwrap();
+        hypr.classes_on.insert(
+            "omarchy-spaces-restore-1".into(),
+            ("^Files$".into(), "special:omarchy-spaces-1".into()),
+        );
+        hypr.classes_on.insert(
+            "omarchy-spaces-restore-placeholders".into(),
+            (r"^org\.quickshell$".into(), "special:omarchy-spaces".into()),
+        );
+    }
     let late = env.add_window("special:omarchy-spaces-1");
     let late = late.trim_start_matches("0x");
+    let stray_ph = env.add_window("special:omarchy-spaces");
+    let stray_ph_addr = u32::from_str_radix(stray_ph.trim_start_matches("0x"), 16).unwrap();
+    {
+        let mut hypr = env.hypr.lock().unwrap();
+        hypr.classes.insert(stray_ph_addr, "org.quickshell".into());
+        hypr.titles
+            .insert(stray_ph_addr, "omarchy-spaces placeholder 99-s1-0".into());
+    }
     env.event(&format!(
         "openwindow>>{late},special:omarchy-spaces-1,Files,Home"
     ));
     assert!(!cleared(Duration::from_millis(600)));
 
     // Once the restore lock is released (as when `space restore` is killed),
-    // `watch` moves the stray window out and turns off the leftover rule.
+    // `watch` closes the stray placeholder, moves the stray window out, and
+    // turns off all leftover restore rules.
     drop(restoring);
     assert!(cleared(Duration::from_secs(3)));
     assert_eq!(env.windows(), ["s1:1", "s1:1"]);

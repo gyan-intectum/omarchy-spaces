@@ -15,6 +15,7 @@ pub struct Entry {
     pub hidden: bool,
     pub terminal: bool,
     pub exec: Option<String>,
+    pub icon: Option<String>,
 }
 
 /// Desktop entries indexed by ID, with higher-precedence XDG data directories
@@ -107,6 +108,15 @@ impl Entries {
             .as_deref()?;
         first_exec_arg(exec)
     }
+
+    /// The icon of a non-hidden entry, by its name in the icon theme or path.
+    pub fn icon(&self, id: &str) -> Option<&str> {
+        self.by_id
+            .get(id)
+            .filter(|entry| !entry.hidden)?
+            .icon
+            .as_deref()
+    }
 }
 
 /// Caches desktop entries and reloads only when any `applications/` directory's
@@ -196,6 +206,9 @@ fn parse_entry(id: String, text: &str) -> Entry {
             "Exec" if !value.is_empty() => {
                 entry.exec = Some(value.to_string());
             }
+            "Icon" if !value.is_empty() => {
+                entry.icon = Some(value.to_string());
+            }
             _ => {}
         }
     }
@@ -267,8 +280,8 @@ mod tests {
         write_entry(
             dir.path(),
             "web",
-            "[Desktop Entry]\nTryExec=no\nExec=/opt/web --flag %U\n\
-             [Desktop Action new]\nExec=/opt/other\nHidden=true\nTerminal=true\n",
+            "[Desktop Entry]\nTryExec=no\nExec=/opt/web --flag %U\nIcon=web-browser\n\
+             [Desktop Action new]\nExec=/opt/other\nIcon=other\nHidden=true\nTerminal=true\n",
         );
         write_entry(
             dir.path(),
@@ -277,7 +290,9 @@ mod tests {
         );
         let entries = Entries::from_dirs(&[dir.path().to_path_buf()]);
         assert_eq!(entries.program("web").as_deref(), Some("/opt/web"));
+        assert_eq!(entries.icon("web"), Some("web-browser"));
         assert_eq!(entries.program("spaced").as_deref(), Some("/opt/my app/bin"));
+        assert_eq!(entries.icon("spaced"), None);
         assert_eq!(program_in(dir.path(), "none"), None);
         assert!(entries.is_valid("web"), "action's Hidden=true is ignored");
         assert_eq!(entries.of_class("web"), Some("web"));
@@ -332,7 +347,7 @@ mod tests {
         write_entry(
             system.path(),
             "files",
-            "[Desktop Entry]\nExec=/usr/bin/files\nStartupWMClass=Files\n",
+            "[Desktop Entry]\nExec=/usr/bin/files\nIcon=system-file-manager\nStartupWMClass=Files\n",
         );
         write_entry(
             user.path(),
@@ -344,5 +359,6 @@ mod tests {
         assert_eq!(entries.of_class("Files"), None);
         assert_eq!(entries.of_class("files"), None);
         assert_eq!(entries.program("files"), None);
+        assert_eq!(entries.icon("files"), None);
     }
 }

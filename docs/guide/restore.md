@@ -1,6 +1,6 @@
 # Restoring your spaces
 
-After you log out or restart, your spaces open again by themselves, `home` included, and you're back in the space you were in, unless you've started on something else. Each tab's windows are staged out of sight and moved onto the tab arranged in one animation-free step.
+After you log out or restart, your spaces open again by themselves, `home` included, and you're back in the space you were in, unless you've started on something else. Each tab's windows are staged out of sight and moved onto the tab arranged in one animation-free step. Until a slow window opens, a translucent placeholder showing its app's icon holds its place and swaps out cleanly once the window is ready.
 
 ## What comes back
 
