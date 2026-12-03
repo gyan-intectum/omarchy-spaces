@@ -273,6 +273,20 @@ pub(super) fn match_window(
             None => return Matched::Unmatched,
         },
     };
+    // An app that runs as one process opens the window of a start in flight
+    // from the process an earlier, identical start began.
+    if let Some(in_flight) = &mut lane.in_flight
+        && !in_flight.filled
+        && in_flight.launch == launch
+    {
+        in_flight.filled = true;
+        in_flight.last_window_at = Some(now);
+        let place = in_flight.place;
+        if let Some(entry) = known.iter_mut().find(|k| k.place == place) {
+            entry.claimed = true;
+        }
+        return Matched::Place(place);
+    }
     let Some(place) = lane.take_identical(&launch) else {
         return Matched::Unmatched;
     };
@@ -631,6 +645,31 @@ mod tests {
             Matched::Unmatched
         );
         assert_eq!(lanes[1].queued.len(), 1);
+    }
+
+    #[test]
+    fn a_window_from_an_earlier_identical_starts_process_takes_the_place_in_flight() {
+        let starts = starts_for(vec![browser("https://a/"), browser("https://a/")]);
+        let mut known = known_of(&starts);
+        let (_, mut lanes) = sort(starts);
+        let now = Instant::now();
+
+        assert_eq!(start_next(&mut lanes[0], now), (0, 0));
+        let first = opened("0x1", &lanes[0], Some("tok-0"));
+        assert_eq!(
+            match_window(&first, &mut known, &mut lanes, now),
+            Matched::Place((0, 0))
+        );
+        lanes[0].in_flight = None;
+        assert_eq!(start_next(&mut lanes[0], now), (0, 1));
+
+        // The second start asks the first's process for a window.
+        let second = opened("0x2", &lanes[0], Some("tok-0"));
+        assert_eq!(
+            match_window(&second, &mut known, &mut lanes, now),
+            Matched::Place((0, 1))
+        );
+        assert!(lanes[0].in_flight.as_ref().unwrap().filled);
     }
 
     #[test]
