@@ -90,7 +90,7 @@ Item {
   readonly property string appsKey: {
     var list = root.tab && root.tab.apps && typeof root.tab.apps.length === "number" ? root.tab.apps : []
     var parts = []
-    for (var i = 0; i < list.length && parts.length < root.maxIcons; i++) {
+    for (var i = 0; i < list.length; i++) {
       var app = list[i]
       if (!app) continue
       parts.push(String(app.class || "") + "\t" + String(app.program || ""))
@@ -103,12 +103,21 @@ Item {
     if (!root.appsKey) return []
     var entries = root.appsKey.split("\n")
     var out = []
-    for (var i = 0; i < entries.length; i++) {
+    var seen = {}
+    // Draws each icon once: apps that resolve to the same icon (like several
+    // terminals) share one, and only distinct icons count towards `max`.
+    function add(item) {
+      var key = item.glyph ? "glyph:" + item.glyph : "urls:" + item.candidates.join("\n")
+      if (seen[key]) return
+      seen[key] = true
+      out.push(item)
+    }
+    for (var i = 0; i < entries.length && out.length < root.maxIcons; i++) {
       var pair = entries[i].split("\t")
       var app = { class: pair[0] || "", program: pair[1] || "" }
       var mapped = root.mappedValue(app)
       if (mapped && !root.isImagePath(mapped)) {
-        out.push({ glyph: mapped, candidates: [] })
+        add({ glyph: mapped, candidates: [] })
         continue
       }
       var urls = []
@@ -128,11 +137,11 @@ Item {
       }
       urls = urls.filter(function(u) { return u !== "" })
       if (urls.length > 0) {
-        out.push({ glyph: "", candidates: urls })
+        add({ glyph: "", candidates: urls })
       } else {
         var fb = root.fallbackValue()
-        if (fb && !root.isImagePath(fb)) out.push({ glyph: fb, candidates: [] })
-        else if (fb) out.push({ glyph: "", candidates: [root.toUrl(fb)] })
+        if (fb && !root.isImagePath(fb)) add({ glyph: fb, candidates: [] })
+        else if (fb) add({ glyph: "", candidates: [root.toUrl(fb)] })
       }
     }
     return out
