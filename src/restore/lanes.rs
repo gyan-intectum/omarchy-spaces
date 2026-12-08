@@ -215,9 +215,9 @@ fn sort(starts: Vec<Start>) -> (TokenLane, Vec<ClassLane>) {
 /// 2. Class lane fallback, in the lane owning `window.workspace`. The start
 ///    that opened the window is the one its token names, else the one in
 ///    flight. The window takes that start's place if it's still empty, else
-///    the first queued place whose `Launch` equals that start's. So an extra
-///    window from an earlier start never takes the place of the start in
-///    flight.
+///    the start in flight's if it's still empty with an identical `Launch`,
+///    else the first queued place with an identical `Launch`. So an extra
+///    window from a different earlier start never takes the place in flight.
 /// 3. Otherwise `Matched::Unmatched` (handled by the safety net).
 pub(super) fn match_window(
     window: &OpenedWindow,
